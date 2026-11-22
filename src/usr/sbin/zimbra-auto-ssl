@@ -26,6 +26,7 @@ ZIMBRA_CERT_DIR="/opt/zimbra/ssl/zimbra/commercial"
 ZIMBRA_MAIN_CRT="${ZIMBRA_CERT_DIR}/commercial.crt"
 ZIMBRA_MAIN_KEY="${ZIMBRA_CERT_DIR}/commercial.key"
 ZIMBRA_LE_BASE="/opt/zimbra/ssl/letsencrypt"
+BACKUP_BASE_DIR="/var/backups/zimbra-auto-ssl"
 
 PROXY_STOPPED_BY_SCRIPT=0
 MAILBOXD_STOPPED_BY_SCRIPT=0
@@ -645,6 +646,30 @@ renew_and_deploy_domains() {
         return 1
     fi
 
+    # Đảm bảo luôn giữ $(zmhostname) làm Primary Domain đầu tiên trên Zimbra
+    # để các dịch vụ nội bộ (zmldap, zmconfigd, zmmailboxd) không bao giờ lỗi TLS khi restart
+    if [ -x /opt/zimbra/bin/zmcertmgr ]; then
+        local zh_main
+        zh_main="$(get_zimbra_hostname | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
+        if [ -n "$zh_main" ] && [[ "$zh_main" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]]; then
+            local already_in=0
+            for d in "${domains_to_process[@]}"; do
+                if [ "$d" = "$zh_main" ]; then
+                    already_in=1
+                    break
+                fi
+            done
+            if [ "$already_in" -eq 0 ] && [[ " ${EXCLUDE_DOMAINS//,/ } " != *" ${zh_main} "* ]]; then
+                local zh_cert
+                zh_cert="$(find_cert_file_for_domain "$zh_main" || true)"
+                if [ -z "$zh_cert" ] || ! is_commercial_paid_cert "$zh_cert"; then
+                    log_msg "INFO" "Tự động giữ hostname chính của Zimbra (${zh_main}) làm Primary CN/SAN để đảm bảo Zimbra LDAP/Mailboxd hoạt động ổn định."
+                    domains_to_process=("$zh_main" "${domains_to_process[@]}")
+                fi
+            fi
+        fi
+    fi
+
     # Chống chạy trùng tiến trình (Trả về mã 2 nếu đang có tiến trình khác chạy)
     if [ -f "$LOCK_FILE" ]; then
         local old_pid
@@ -695,9 +720,13 @@ renew_and_deploy_domains() {
         fi
     fi
 
-    # Bước 2: Chạy Certbot Standalone
-    log_msg "INFO" "[2/6] Đang xin chứng chỉ Let's Encrypt qua Certbot Standalone..."
-    if ! certbot certonly --standalone \
+    # Bước 2: Chạy Certbot Standalone (Bọc timeout 180s để không bao giờ treo zmproxyctl quá 3 phút)
+    log_msg "INFO" "[2/6] Đang xin chứng chỉ Let's Encrypt qua Certbot Standalone (Timeout tối đa 180s)..."
+    local timeout_cmd=()
+    if command -v timeout >/dev/null 2>&1; then
+        timeout_cmd=("timeout" "180")
+    fi
+    if ! "${timeout_cmd[@]}" certbot certonly --standalone \
         --non-interactive \
         --agree-tos \
         --expand \
@@ -706,7 +735,7 @@ renew_and_deploy_domains() {
         --cert-name "${primary_domain}" \
         "${email_arg[@]}" \
         "${certbot_domain_args[@]}" >> "${LOG_FILE}" 2>&1; then
-        log_msg "ERROR" "Certbot cấp chứng chỉ thất bại! Đang khôi phục lại Zimbra Proxy..."
+        log_msg "ERROR" "Certbot cấp chứng chỉ thất bại hoặc quá thời gian chờ (180s)! Đang khôi phục lại Zimbra Proxy..."
         cleanup_on_exit
         trap - EXIT
         return 1
@@ -768,11 +797,14 @@ renew_and_deploy_domains() {
             fi
         fi
 
-        # Bước 5: Backup SSL cũ & Deploy chứng chỉ mới
+        # Bước 5: Backup SSL cũ ra thư mục riêng (/var/backups/zimbra-auto-ssl, giữ tối đa 5 bản) & Deploy chứng chỉ mới
         log_msg "INFO" "[5/6] Đang sao lưu SSL cũ và cài đặt chứng chỉ mới vào Zimbra (zmcertmgr deploycrt comm)..."
-        local backup_dir="${ZIMBRA_CERT_DIR}.bak.$(date '+%Y%m%d_%H%M%S')"
+        mkdir -p "$BACKUP_BASE_DIR" 2>/dev/null || true
+        local backup_dir="${BACKUP_BASE_DIR}/commercial.bak.$(date '+%Y%m%d_%H%M%S')"
         if [ -d "$ZIMBRA_CERT_DIR" ]; then
             cp -a "$ZIMBRA_CERT_DIR" "$backup_dir" 2>/dev/null || true
+            # Tự động dọn dẹp giữ lại tối đa 5 bản backup gần nhất để không tốn dung lượng ổ đĩa
+            ls -dt "${BACKUP_BASE_DIR}"/commercial.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -rf 2>/dev/null || true
         fi
         mkdir -p "$ZIMBRA_CERT_DIR"
         cp -rf "${zimbra_le_dir}/privkey.pem" "$ZIMBRA_MAIN_KEY"
@@ -1263,6 +1295,9 @@ tui_view_logs() {
 }
 
 run_tui_main() {
+    if ! command -v certbot >/dev/null 2>&1; then
+        ensure_dependencies
+    fi
     local dlg
     dlg="$(get_dialog_bin)"
     while true; do

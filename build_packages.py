@@ -395,10 +395,7 @@ def build_rpm_package() -> Path:
 ln -sf /usr/sbin/zimbra-auto-ssl /usr/bin/zimbra-auto-ssl 2>/dev/null || true
 touch /var/log/zimbra-auto-ssl.log 2>/dev/null || true
 chmod 640 /var/log/zimbra-auto-ssl.log 2>/dev/null || true
-if ! command -v certbot >/dev/null 2>&1; then
-    echo "[zimbra-auto-ssl] Dang kiem tra va cai dat certbot..."
-    /usr/sbin/zimbra-auto-ssl install-deps >/dev/null 2>&1 || true
-fi
+mkdir -p /var/backups/zimbra-auto-ssl 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
