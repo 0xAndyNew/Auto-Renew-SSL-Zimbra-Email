@@ -1,0 +1,1452 @@
+#!/bin/bash
+# ==============================================================================
+# ZIMBRA AUTO-SSL MANAGER v1.0.0
+# Công cụ tự động cấp & gia hạn SSL Let's Encrypt cho mọi máy chủ Zimbra
+# Hỗ trợ:
+# - Giao diện Menu đồ họa trong SSH Terminal (TUI: whiptail / dialog / ANSI)
+# - Tự động quét toàn bộ domain trên Zimbra (zmhostname + zmprov)
+# - Chọn Domain [X] để: (1) Gia hạn chứng chỉ ngay hoặc (2) Thêm vào lịch tự động
+#   (Các domain không tích chọn [ ] tuyệt đối không thực hiện)
+# - Tự động nhận diện & bảo vệ tên miền đang dùng SSL Mua trả phí
+# - Đặt lịch Đích danh theo Ngày hết hạn thực tế của chứng chỉ (Expiry - N ngày)
+#   tránh quét liên tục hàng ngày.
+# ==============================================================================
+
+set -o pipefail
+
+VERSION="1.0.0"
+CONFIG_DIR="/etc/zimbra-auto-ssl"
+CONFIG_FILE="${CONFIG_DIR}/config.conf"
+SHARE_DIR="/usr/share/zimbra-auto-ssl"
+BUILTIN_ISRG_ROOT="${SHARE_DIR}/isrgrootx1.pem"
+CRON_FILE="/etc/cron.d/zimbra-auto-ssl"
+SYSTEMD_TIMER_FILE="/lib/systemd/system/zimbra-auto-ssl.timer"
+LOCK_FILE="/var/run/zimbra-auto-ssl.lock"
+ZIMBRA_CERT_DIR="/opt/zimbra/ssl/zimbra/commercial"
+ZIMBRA_MAIN_CRT="${ZIMBRA_CERT_DIR}/commercial.crt"
+ZIMBRA_MAIN_KEY="${ZIMBRA_CERT_DIR}/commercial.key"
+ZIMBRA_LE_BASE="/opt/zimbra/ssl/letsencrypt"
+
+PROXY_STOPPED_BY_SCRIPT=0
+MAILBOXD_STOPPED_BY_SCRIPT=0
+
+# ------------------------------------------------------------------------------
+# 1. NẠP & LƯU CẤU HÌNH (AN TOÀN VỚI MỌI KÝ TỰ ĐẶC BIỆT)
+# ------------------------------------------------------------------------------
+load_config() {
+    SCHEDULE_TIME="02:30"
+    RENEW_BEFORE_DAYS="5"
+    NEXT_SCHEDULED_DATE=""
+    SELECTED_DOMAINS=""
+    EXTRA_DOMAINS=""
+    EXCLUDE_DOMAINS=""
+    PROTECT_COMMERCIAL_SSL="true"
+    AUTO_DISCOVER_ZIMBRA_DOMAINS="true"
+    DISCOVER_MAIL_PREFIX="true"
+    DISCOVER_ROOT_DOMAIN="false"
+    VERIFY_DNS_BEFORE_CERTBOT="true"
+    ADMIN_EMAIL=""
+    RESTART_MODE="full"
+    LOG_FILE="/var/log/zimbra-auto-ssl.log"
+
+    if [ -f "$CONFIG_FILE" ]; then
+        # shellcheck disable=SC1090
+        source "$CONFIG_FILE"
+    else
+        mkdir -p "$CONFIG_DIR"
+        cat > "$CONFIG_FILE" <<EOF
+SCHEDULE_TIME="${SCHEDULE_TIME}"
+RENEW_BEFORE_DAYS="${RENEW_BEFORE_DAYS}"
+NEXT_SCHEDULED_DATE="${NEXT_SCHEDULED_DATE}"
+SELECTED_DOMAINS="${SELECTED_DOMAINS}"
+EXTRA_DOMAINS="${EXTRA_DOMAINS}"
+EXCLUDE_DOMAINS="${EXCLUDE_DOMAINS}"
+PROTECT_COMMERCIAL_SSL="${PROTECT_COMMERCIAL_SSL}"
+AUTO_DISCOVER_ZIMBRA_DOMAINS="${AUTO_DISCOVER_ZIMBRA_DOMAINS}"
+DISCOVER_MAIL_PREFIX="${DISCOVER_MAIL_PREFIX}"
+DISCOVER_ROOT_DOMAIN="${DISCOVER_ROOT_DOMAIN}"
+VERIFY_DNS_BEFORE_CERTBOT="${VERIFY_DNS_BEFORE_CERTBOT}"
+ADMIN_EMAIL="${ADMIN_EMAIL}"
+RESTART_MODE="${RESTART_MODE}"
+LOG_FILE="${LOG_FILE}"
+EOF
+    fi
+}
+
+save_config_value() {
+    local key="$1"
+    local val="$2"
+    mkdir -p "$CONFIG_DIR"
+    touch "$CONFIG_FILE"
+    local tmp_f="${CONFIG_FILE}.tmp.$$"
+    if grep -qE "^${key}=" "$CONFIG_FILE" 2>/dev/null; then
+        awk -v k="$key" -v v="$val" '
+            index($0, k "=") == 1 { print k "=\"" v "\""; next }
+            { print }
+        ' "$CONFIG_FILE" > "$tmp_f" && mv -f "$tmp_f" "$CONFIG_FILE"
+    else
+        echo "${key}=\"${val}\"" >> "$CONFIG_FILE"
+    fi
+    rm -f "$tmp_f" 2>/dev/null || true
+    load_config
+}
+
+log_msg() {
+    local level="$1"
+    shift
+    local msg="$*"
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    mkdir -p "$(dirname "${LOG_FILE:-/var/log/zimbra-auto-ssl.log}")" 2>/dev/null || true
+    echo "[${ts}] [${level}] ${msg}" | tee -a "${LOG_FILE:-/var/log/zimbra-auto-ssl.log}"
+}
+
+# ------------------------------------------------------------------------------
+# 2. CƠ CHẾ AN TOÀN (TRAP KHÔI PHỤC ZIMBRA PROXY KHI CÓ SỰ CỐ)
+# ------------------------------------------------------------------------------
+cleanup_on_exit() {
+    local exit_code=$?
+    if [ "$PROXY_STOPPED_BY_SCRIPT" -eq 1 ]; then
+        log_msg "WARN" "Phát hiện quá trình dừng đột ngột khi Zimbra Proxy đang tắt. Đang tự động bật lại zmproxyctl..."
+        if [ -x /opt/zimbra/bin/zmproxyctl ]; then
+            su - zimbra -c "zmproxyctl start" >> "${LOG_FILE:-/var/log/zimbra-auto-ssl.log}" 2>&1 || true
+        fi
+        PROXY_STOPPED_BY_SCRIPT=0
+    fi
+    if [ "$MAILBOXD_STOPPED_BY_SCRIPT" -eq 1 ]; then
+        log_msg "WARN" "Đang tự động bật lại zmmailboxdctl..."
+        if [ -x /opt/zimbra/bin/zmmailboxdctl ]; then
+            su - zimbra -c "zmmailboxdctl start" >> "${LOG_FILE:-/var/log/zimbra-auto-ssl.log}" 2>&1 || true
+        fi
+        MAILBOXD_STOPPED_BY_SCRIPT=0
+    fi
+    rm -f "$LOCK_FILE" 2>/dev/null || true
+    return $exit_code
+}
+
+# ------------------------------------------------------------------------------
+# 3. KIỂM TRA & CÀI ĐẶT CÔNG CỤ PHỤ THUỘC (CERTBOT, OPENSSL, DNS, WHIPTAIL)
+# ------------------------------------------------------------------------------
+ensure_dependencies() {
+    local missing=()
+    command -v certbot >/dev/null 2>&1 || missing+=("certbot")
+    command -v openssl >/dev/null 2>&1 || missing+=("openssl")
+    command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 || missing+=("wget")
+    command -v whiptail >/dev/null 2>&1 || command -v dialog >/dev/null 2>&1 || missing+=("whiptail")
+
+    if [ ${#missing[@]} -eq 0 ]; then
+        return 0
+    fi
+
+    log_msg "INFO" "Đang kiểm tra và cài đặt các gói phụ thuộc còn thiếu: ${missing[*]}..."
+    if command -v apt-get >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq certbot openssl wget curl dnsutils whiptail cron >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y epel-release >/dev/null 2>&1 || true
+        dnf install -y certbot openssl wget curl bind-utils newt cronie >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y epel-release >/dev/null 2>&1 || true
+        yum install -y certbot openssl wget curl bind-utils newt cronie >/dev/null 2>&1 || true
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 4. ĐỌC THÔNG TIN CHỨNG CHỈ SSL & NHẬN DIỆN BẢO VỆ SSL MUA TRẢ PHÍ
+#    (Tương thích 100% với cả OpenSSL 1.0.2 trên CentOS 7 lẫn OpenSSL 1.1.1 / 3.x)
+# ------------------------------------------------------------------------------
+get_zimbra_hostname() {
+    local zh=""
+    if [ -x /opt/zimbra/bin/zmhostname ]; then
+        zh="$(su - zimbra -c "zmhostname" 2>/dev/null | tr -d '\r\n ')"
+    fi
+    if [ -z "$zh" ]; then
+        zh="$(hostname -f 2>/dev/null || hostname)"
+    fi
+    echo "$zh"
+}
+
+get_cert_sans() {
+    local cert_file="$1"
+    [ -f "$cert_file" ] || return 1
+    openssl x509 -in "$cert_file" -noout -text 2>/dev/null \
+        | awk '/Subject Alternative Name/ {getline; print}' \
+        | tr ',' '\n' \
+        | sed -n 's/.*DNS:\([^ ,]*\).*/\1/p' \
+        | tr '[:upper:]' '[:lower:]' \
+        | tr '\n' ' ' \
+        | xargs
+}
+
+get_cert_cn() {
+    local cert_file="$1"
+    [ -f "$cert_file" ] || return 1
+    openssl x509 -in "$cert_file" -noout -subject 2>/dev/null \
+        | sed -n 's/.*CN\s*=\s*\([^,\/ ]*\).*/\1/p' \
+        | tr '[:upper:]' '[:lower:]' \
+        | head -n1
+}
+
+cert_covers_domain() {
+    local cert_file="$1"
+    local dom
+    dom="$(echo "$2" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+    [ -f "$cert_file" ] && [ -n "$dom" ] || return 1
+    local sans cn
+    sans="$(get_cert_sans "$cert_file" || true)"
+    cn="$(get_cert_cn "$cert_file" || true)"
+    [[ " ${sans} ${cn} " == *" ${dom} "* ]]
+}
+
+find_cert_file_for_domain() {
+    local dom
+    dom="$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+    if [ -n "$dom" ] && [ -f "/etc/letsencrypt/live/${dom}/cert.pem" ]; then
+        echo "/etc/letsencrypt/live/${dom}/cert.pem"
+        return 0
+    fi
+    if [ -f "$ZIMBRA_MAIN_CRT" ]; then
+        if [ -z "$dom" ] || cert_covers_domain "$ZIMBRA_MAIN_CRT" "$dom"; then
+            echo "$ZIMBRA_MAIN_CRT"
+            return 0
+        fi
+    fi
+    # Quét trong /etc/letsencrypt/live/*/cert.pem xem cert nào chứa domain này trong SAN
+    local f
+    for f in /etc/letsencrypt/live/*/cert.pem; do
+        [ -f "$f" ] || continue
+        if cert_covers_domain "$f" "$dom"; then
+            echo "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_cert_issuer_short() {
+    local cert_file="$1"
+    [ -f "$cert_file" ] || { echo "Chưa có SSL"; return 1; }
+    local issuer
+    issuer="$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null || true)"
+    if echo "$issuer" | grep -qiE "Let's Encrypt|ISRG|Fake LE"; then
+        echo "Let's Encrypt"
+    elif echo "$issuer" | grep -qiE "ZeroSSL"; then
+        echo "ZeroSSL"
+    elif echo "$issuer" | grep -qiE "Zimbra"; then
+        echo "Zimbra Self-Signed"
+    else
+        local org
+        org="$(echo "$issuer" | sed -n 's/.*O\s*=\s*\([^,/]*\).*/\1/p' | head -n1)"
+        if [ -z "$org" ]; then
+            org="$(echo "$issuer" | sed -n 's/.*CN\s*=\s*\([^,/]*\).*/\1/p' | head -n1)"
+        fi
+        echo "${org:-Commercial CA}"
+    fi
+}
+
+is_commercial_paid_cert() {
+    local cert_file="$1"
+    [ -f "$cert_file" ] || return 1
+    # Kiểm tra chứng chỉ còn hạn không
+    openssl x509 -checkend 0 -noout -in "$cert_file" >/dev/null 2>&1 || return 1
+    local issuer_short
+    issuer_short="$(get_cert_issuer_short "$cert_file")"
+    case "$issuer_short" in
+        "Let's Encrypt"|"ZeroSSL"|"Zimbra Self-Signed"|"Chưa có SSL")
+            return 1
+            ;;
+        *)
+            # Kiểm tra có phải tự ký (Self-Signed: subject == issuer) không
+            local subj iss
+            subj="$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//')"
+            iss="$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//')"
+            if [ -n "$subj" ] && [ "$subj" = "$iss" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+    esac
+}
+
+get_cert_expiry_epoch() {
+    local cert_file="$1"
+    [ -f "$cert_file" ] || { echo 0; return 1; }
+    local end_str
+    end_str="$(openssl x509 -enddate -noout -in "$cert_file" 2>/dev/null | cut -d= -f2)"
+    [ -n "$end_str" ] || { echo 0; return 1; }
+    date -d "$end_str" +%s 2>/dev/null || echo 0
+}
+
+get_cert_expiry_date_formatted() {
+    local cert_file="$1"
+    local ep
+    ep="$(get_cert_expiry_epoch "$cert_file")"
+    if [ "$ep" -le 0 ]; then
+        echo "Chưa có"
+    else
+        date -d "@${ep}" '+%d/%m/%Y %H:%M' 2>/dev/null || echo "N/A"
+    fi
+}
+
+get_cert_days_left() {
+    local cert_file="$1"
+    local ep
+    ep="$(get_cert_expiry_epoch "$cert_file")"
+    if [ "$ep" -le 0 ]; then
+        echo -1
+        return 1
+    fi
+    local now_ep
+    now_ep="$(date +%s)"
+    local diff=$(( (ep - now_ep) / 86400 ))
+    echo "$diff"
+}
+
+get_zimbra_services_status() {
+    if [ ! -d /opt/zimbra/bin ]; then
+        echo "Chưa cài Zimbra trên máy này (Chế độ độc lập)"
+        return 0
+    fi
+    local p_st="STOPPED" m_st="STOPPED" mta_st="STOPPED"
+    if [ -x /opt/zimbra/bin/zmproxyctl ] && su - zimbra -c "zmproxyctl status" >/dev/null 2>&1; then
+        p_st="RUNNING"
+    fi
+    if [ -x /opt/zimbra/bin/zmmailboxdctl ] && su - zimbra -c "zmmailboxdctl status" >/dev/null 2>&1; then
+        m_st="RUNNING"
+    fi
+    if [ -x /opt/zimbra/bin/zmmtactl ] && su - zimbra -c "zmmtactl status" >/dev/null 2>&1; then
+        mta_st="RUNNING"
+    fi
+    echo "zmproxyctl: ${p_st} | zmmailboxdctl: ${m_st} | zmmtactl: ${mta_st}"
+}
+
+# ------------------------------------------------------------------------------
+# 5. QUÉT TOÀN BỘ DOMAIN TRÊN ZIMBRA & KIỂM TRA DNS
+# ------------------------------------------------------------------------------
+get_server_ips() {
+    local ips=""
+    ips="$(hostname -I 2>/dev/null || ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1)"
+    local pub_ip=""
+    if command -v curl >/dev/null 2>&1; then
+        pub_ip="$(curl -s -m 3 https://api.ipify.org 2>/dev/null || curl -s -m 3 https://ifconfig.me 2>/dev/null || true)"
+    elif command -v wget >/dev/null 2>&1; then
+        pub_ip="$(wget -qO- -T 3 https://api.ipify.org 2>/dev/null || true)"
+    fi
+    echo "${ips} ${pub_ip}" | tr '\n' ' '
+}
+
+resolve_domain_ip() {
+    local dom="$1"
+    local resolved=""
+    if command -v getent >/dev/null 2>&1; then
+        resolved="$(getent ahosts "$dom" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9]+\.' | sort -u | head -n1)"
+    fi
+    if [ -z "$resolved" ] && command -v dig >/dev/null 2>&1; then
+        resolved="$(dig +short A "$dom" 2>/dev/null | grep -E '^[0-9]+\.' | head -n1)"
+    fi
+    if [ -z "$resolved" ] && command -v host >/dev/null 2>&1; then
+        resolved="$(host -t A "$dom" 2>/dev/null | awk '/has address/ {print $4}' | head -n1)"
+    fi
+    echo "$resolved"
+}
+
+check_domain_dns_status() {
+    local dom="$1"
+    local server_ips="${2:-}"
+    local rip
+    rip="$(resolve_domain_ip "$dom")"
+    if [ -z "$rip" ]; then
+        echo "NO_DNS"
+        return 1
+    fi
+    if [ -n "$(echo "$server_ips" | xargs)" ]; then
+        if echo " ${server_ips} " | grep -qF " ${rip} "; then
+            echo "OK:${rip}"
+            return 0
+        else
+            echo "DIFF_IP:${rip}"
+            return 0
+        fi
+    fi
+    echo "OK:${rip}"
+    return 0
+}
+
+discover_zimbra_domains() {
+    load_config
+    local list=()
+    local seen=" "
+    add_dom() {
+        local d
+        d="$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ,;')"
+        [ -n "$d" ] || return
+        [[ "$d" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] || return
+        if [[ "$seen" != *" ${d} "* ]]; then
+            seen="${seen}${d} "
+            list+=("$d")
+        fi
+    }
+
+    local primary
+    primary="$(get_zimbra_hostname)"
+    add_dom "$primary"
+
+    if [ "${AUTO_DISCOVER_ZIMBRA_DOMAINS}" = "true" ] && [ -x /opt/zimbra/bin/zmprov ]; then
+        local zdomains
+        zdomains="$(su - zimbra -c "zmprov -l gad" 2>/dev/null || true)"
+        local zd
+        for zd in $zdomains; do
+            zd="$(echo "$zd" | tr -d '\r\n ')"
+            [ -n "$zd" ] || continue
+            # Quét zimbraVirtualHostname
+            local vhosts
+            vhosts="$(su - zimbra -c "zmprov -l gd ${zd} zimbraVirtualHostname" 2>/dev/null | awk '/^zimbraVirtualHostname:/ {print $2}')"
+            local vh
+            for vh in $vhosts; do
+                add_dom "$vh"
+            done
+            if [ "${DISCOVER_MAIL_PREFIX}" = "true" ]; then
+                add_dom "mail.${zd}"
+            fi
+            if [ "${DISCOVER_ROOT_DOMAIN}" = "true" ]; then
+                add_dom "${zd}"
+            fi
+        done
+    fi
+
+    # Thêm các domain trong SELECTED_DOMAINS và EXTRA_DOMAINS
+    local ed
+    for ed in ${SELECTED_DOMAINS//,/ } ${EXTRA_DOMAINS//,/ }; do
+        add_dom "$ed"
+    done
+
+    printf '%s\n' "${list[@]}"
+}
+
+is_domain_selected() {
+    local dom="$1"
+    local norm_sel=" ${SELECTED_DOMAINS//,/ } "
+    [[ "$norm_sel" == *" ${dom} "* ]]
+}
+
+# ------------------------------------------------------------------------------
+# 6. ĐẶT LỊCH ĐÍCH DANH THEO NGÀY HẾT HẠN CHỨNG CHỈ (TARGET-DATE SCHEDULING)
+#    (Không quét hàng ngày: Đọc ngày hết hạn thực tế -> Trừ RENEW_BEFORE_DAYS
+#     -> Đặt Cron & Systemd Timer chỉ kích hoạt đúng vào ngày giờ đó)
+# ------------------------------------------------------------------------------
+calculate_and_apply_exact_schedule() {
+    local mode="${1:-normal}" # normal | retry-tomorrow
+    load_config
+
+    local clean_selected
+    clean_selected="$(echo "${SELECTED_DOMAINS//,/ }" | xargs)"
+
+    local hour min
+    hour="$(echo "${SCHEDULE_TIME:-02:30}" | cut -d: -f1)"
+    min="$(echo "${SCHEDULE_TIME:-02:30}" | cut -d: -f2)"
+    [[ "$hour" =~ ^[0-9]{1,2}$ ]] || hour="02"
+    [[ "$min" =~ ^[0-9]{1,2}$ ]] || min="30"
+    hour="$(printf '%02d' "$((10#$hour))")"
+    min="$(printf '%02d' "$((10#$min))")"
+
+    local before_days="${RENEW_BEFORE_DAYS:-5}"
+    [[ "$before_days" =~ ^[0-9]+$ ]] || before_days=5
+
+    if [ -z "$clean_selected" ]; then
+        save_config_value "NEXT_SCHEDULED_DATE" "Chưa bật (Chưa chọn domain tự động)"
+        cat > "$CRON_FILE" <<EOF
+# ZIMBRA AUTO-SSL: Hiện chưa có domain nào được chọn trong lịch tự động.
+# Mở giao diện 'zimbra-auto-ssl' -> Mục 2 để tích chọn domain cần tự động gia hạn.
+EOF
+        chmod 644 "$CRON_FILE" 2>/dev/null || true
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop zimbra-auto-ssl.timer >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+
+    local now_ep
+    now_ep="$(date +%s)"
+    local target_ep=0
+
+    if [ "$mode" = "retry-tomorrow" ]; then
+        # Nếu lần chạy vừa rồi lỗi mạng, hẹn thử lại vào đúng giờ SCHEDULE_TIME ngày mai
+        local tomorrow_date
+        tomorrow_date="$(date -d 'tomorrow' '+%Y-%m-%d')"
+        target_ep="$(date -d "${tomorrow_date} ${hour}:${min}:00" +%s)"
+    else
+        # Tìm ngày hết hạn sớm nhất trong số các domain đã chọn tự động.
+        # Nếu có domain nào trong danh sách tự động CHƯA CÓ chứng chỉ SSL, đặt missing_cert=1
+        # để chạy vào khung giờ SCHEDULE_TIME gần nhất.
+        local min_expiry_ep=0
+        local missing_cert=0
+        local d cert_f ep
+        for d in $clean_selected; do
+            cert_f="$(find_cert_file_for_domain "$d" || true)"
+            if [ -n "$cert_f" ] && [ -f "$cert_f" ]; then
+                ep="$(get_cert_expiry_epoch "$cert_f")"
+                if [ "$ep" -gt 0 ]; then
+                    if [ "$min_expiry_ep" -eq 0 ] || [ "$ep" -lt "$min_expiry_ep" ]; then
+                        min_expiry_ep="$ep"
+                    fi
+                else
+                    missing_cert=1
+                fi
+            else
+                missing_cert=1
+            fi
+        done
+
+        if [ "$missing_cert" -eq 1 ]; then
+            min_expiry_ep=0
+        fi
+
+        if [ "$min_expiry_ep" -gt 0 ]; then
+            local calc_ep=$(( min_expiry_ep - (before_days * 86400) ))
+            local calc_date
+            calc_date="$(date -d "@${calc_ep}" '+%Y-%m-%d')"
+            target_ep="$(date -d "${calc_date} ${hour}:${min}:00" +%s)"
+        fi
+
+        # Nếu chứng chỉ chưa có hoặc đã bước vào vùng <= RENEW_BEFORE_DAYS ngày:
+        # Đặt lịch chạy vào khung giờ SCHEDULE_TIME gần nhất (hôm nay hoặc ngày mai)
+        if [ "$target_ep" -le "$now_ep" ]; then
+            local today_date
+            today_date="$(date '+%Y-%m-%d')"
+            local today_target_ep
+            today_target_ep="$(date -d "${today_date} ${hour}:${min}:00" +%s)"
+            if [ "$today_target_ep" -gt "$now_ep" ]; then
+                target_ep="$today_target_ep"
+            else
+                local tom_date
+                tom_date="$(date -d 'tomorrow' '+%Y-%m-%d')"
+                target_ep="$(date -d "${tom_date} ${hour}:${min}:00" +%s)"
+            fi
+        fi
+    fi
+
+    local target_day target_month target_year target_human target_iso
+    target_day="$(date -d "@${target_ep}" '+%d')"
+    target_month="$(date -d "@${target_ep}" '+%m')"
+    target_year="$(date -d "@${target_ep}" '+%Y')"
+    target_human="${hour}:${min} ngày ${target_day}/${target_month}/${target_year}"
+    target_iso="${target_year}-${target_month}-${target_day} ${hour}:${min}:00"
+
+    local cron_min cron_hour cron_day cron_month
+    cron_min="$((10#$min))"
+    cron_hour="$((10#$hour))"
+    cron_day="$((10#$target_day))"
+    cron_month="$((10#$target_month))"
+
+    save_config_value "NEXT_SCHEDULED_DATE" "${target_human}"
+
+    # Ghi Cron job ĐÍCH DANH đúng Ngày & Tháng đã tính (Không chạy hàng ngày)
+    cat > "$CRON_FILE" <<EOF
+# ==============================================================================
+# ZIMBRA AUTO-SSL TARGET-DATE SCHEDULE (Tự động tính từ ngày hết hạn chứng chỉ)
+# Domain tự động : ${clean_selected}
+# Gia hạn trước  : ${before_days} ngày so với ngày hết hạn
+# Ngày hẹn kế tiếp: ${target_human}
+# ==============================================================================
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+${cron_min} ${cron_hour} ${cron_day} ${cron_month} * root /usr/sbin/zimbra-auto-ssl cron-trigger >> ${LOG_FILE:-/var/log/zimbra-auto-ssl.log} 2>&1
+EOF
+    chmod 644 "$CRON_FILE" 2>/dev/null || true
+
+    # Cập nhật Systemd Timer đúng ngày giờ đích danh
+    if [ -d /lib/systemd/system ] || [ -d /etc/systemd/system ]; then
+        local timer_path="$SYSTEMD_TIMER_FILE"
+        [ -d /lib/systemd/system ] || timer_path="/etc/systemd/system/zimbra-auto-ssl.timer"
+        cat > "$timer_path" <<EOF
+[Unit]
+Description=Zimbra Auto-SSL Target-Date Renewal Timer (${target_human})
+
+[Timer]
+OnCalendar=${target_iso}
+Persistent=true
+Unit=zimbra-auto-ssl.service
+
+[Install]
+WantedBy=timers.target
+EOF
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable zimbra-auto-ssl.timer >/dev/null 2>&1 || true
+            systemctl restart zimbra-auto-ssl.timer >/dev/null 2>&1 || true
+        fi
+    fi
+
+    log_msg "INFO" "Đã đặt lịch tự động gia hạn kế tiếp vào đúng: ${target_human} (Trước hạn ${before_days} ngày) cho: ${clean_selected}"
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# 7. QUY TRÌNH CẤP / GIA HẠN & DEPLOY SSL VÀO ZIMBRA (CORE ENGINE)
+# ------------------------------------------------------------------------------
+renew_and_deploy_domains() {
+    local raw_domains="$1"
+    local override_commercial="${2:-false}"
+    load_config
+
+    # Kiểm tra bảo vệ nếu chứng chỉ chính của Zimbra đang là SSL Mua trả phí còn hạn
+    if [ "${PROTECT_COMMERCIAL_SSL}" = "true" ] && [ "$override_commercial" != "true" ]; then
+        if [ -f "$ZIMBRA_MAIN_CRT" ] && is_commercial_paid_cert "$ZIMBRA_MAIN_CRT"; then
+            local main_paid_issuer
+            main_paid_issuer="$(get_cert_issuer_short "$ZIMBRA_MAIN_CRT")"
+            log_msg "WARN" "BẢO VỆ SSL MUA: Chứng chỉ chính trên Zimbra (${ZIMBRA_MAIN_CRT}) đang là SSL trả phí (${main_paid_issuer}) còn hạn. Để bảo vệ, hệ thống không tự động ghi đè (Có thể tắt PROTECT_COMMERCIAL_SSL trong Mục 4 nếu muốn thay thế sang Let's Encrypt)."
+            return 1
+        fi
+    fi
+
+    local domains_to_process=()
+    local server_ips
+    server_ips="$(get_server_ips)"
+
+    local d
+    for d in ${raw_domains//,/ }; do
+        d="$(echo "$d" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
+        [ -n "$d" ] || continue
+
+        # Kiểm tra danh sách loại trừ EXCLUDE_DOMAINS
+        if [[ " ${EXCLUDE_DOMAINS//,/ } " == *" ${d} "* ]]; then
+            log_msg "WARN" "Bỏ qua domain '${d}' vì nằm trong danh sách loại trừ (EXCLUDE_DOMAINS)."
+            continue
+        fi
+
+        # Kiểm tra bảo vệ SSL Mua trả phí trên từng domain
+        if [ "${PROTECT_COMMERCIAL_SSL}" = "true" ] && [ "$override_commercial" != "true" ]; then
+            local existing_cert
+            existing_cert="$(find_cert_file_for_domain "$d" || true)"
+            if [ -n "$existing_cert" ] && is_commercial_paid_cert "$existing_cert"; then
+                local paid_issuer
+                paid_issuer="$(get_cert_issuer_short "$existing_cert")"
+                log_msg "WARN" "BẢO VỆ SSL MUA: Domain '${d}' đang dùng chứng chỉ trả phí (${paid_issuer}) còn hạn. Bỏ qua không ghi đè!"
+                continue
+            fi
+        fi
+
+        # Kiểm tra DNS trước khi gọi Certbot
+        if [ "${VERIFY_DNS_BEFORE_CERTBOT}" = "true" ]; then
+            local dns_res
+            dns_res="$(check_domain_dns_status "$d" "$server_ips" || true)"
+            if [ "$dns_res" = "NO_DNS" ]; then
+                log_msg "WARN" "Domain '${d}' chưa có bản ghi DNS A/AAAA hợp lệ. Tự động bỏ qua để tránh lỗi Certbot."
+                continue
+            fi
+        fi
+
+        domains_to_process+=("$d")
+    done
+
+    if [ ${#domains_to_process[@]} -eq 0 ]; then
+        log_msg "ERROR" "Không có domain hợp lệ nào để thực hiện cấp/gia hạn SSL."
+        return 1
+    fi
+
+    # Chống chạy trùng tiến trình (Trả về mã 2 nếu đang có tiến trình khác chạy)
+    if [ -f "$LOCK_FILE" ]; then
+        local old_pid
+        old_pid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            log_msg "INFO" "Một tiến trình zimbra-auto-ssl khác (PID ${old_pid}) đang thực thi. Bỏ qua lần gọi trùng này."
+            return 2
+        fi
+    fi
+    echo $$ > "$LOCK_FILE"
+    trap cleanup_on_exit EXIT
+
+    ensure_dependencies
+
+    local primary_domain="${domains_to_process[0]}"
+    local certbot_domain_args=()
+    for d in "${domains_to_process[@]}"; do
+        certbot_domain_args+=("-d" "$d")
+    done
+
+    local email_arg=("--register-unsafely-without-email")
+    local eff_email="${ADMIN_EMAIL}"
+    if [ -z "$eff_email" ]; then
+        eff_email="admin@${primary_domain#mail.}"
+    fi
+    if [[ "$eff_email" =~ ^[^@]+@[^@]+\.[^@]+$ ]]; then
+        email_arg=("--email" "$eff_email")
+    fi
+
+    log_msg "INFO" "=================================================================="
+    log_msg "INFO" "Bắt đầu cấp/gia hạn SSL cho: ${domains_to_process[*]}"
+    log_msg "INFO" "Primary Domain (Thư mục chứng chỉ): ${primary_domain}"
+    log_msg "INFO" "=================================================================="
+
+    # Bước 1: Dừng tạm thời Zimbra Proxy để giải phóng Port 80 cho Certbot Standalone
+    if [ -x /opt/zimbra/bin/zmproxyctl ]; then
+        log_msg "INFO" "[1/6] Đang dừng tạm thời Zimbra Proxy (zmproxyctl stop)..."
+        PROXY_STOPPED_BY_SCRIPT=1
+        su - zimbra -c "zmproxyctl stop" >> "${LOG_FILE}" 2>&1 || true
+    fi
+
+    # Nếu cổng 80 vẫn còn bị chiếm bởi zmmailboxdctl (trường hợp Zimbra không bật proxy)
+    if command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ':80\s'; then
+        if [ -x /opt/zimbra/bin/zmmailboxdctl ]; then
+            log_msg "INFO" "Port 80 vẫn đang bận, tạm dừng thêm zmmailboxdctl..."
+            MAILBOXD_STOPPED_BY_SCRIPT=1
+            su - zimbra -c "zmmailboxdctl stop" >> "${LOG_FILE}" 2>&1 || true
+        fi
+    fi
+
+    # Bước 2: Chạy Certbot Standalone
+    log_msg "INFO" "[2/6] Đang xin chứng chỉ Let's Encrypt qua Certbot Standalone..."
+    if ! certbot certonly --standalone \
+        --non-interactive \
+        --agree-tos \
+        --expand \
+        --allow-subset-of-names \
+        --force-renewal \
+        --cert-name "${primary_domain}" \
+        "${email_arg[@]}" \
+        "${certbot_domain_args[@]}" >> "${LOG_FILE}" 2>&1; then
+        log_msg "ERROR" "Certbot cấp chứng chỉ thất bại! Đang khôi phục lại Zimbra Proxy..."
+        cleanup_on_exit
+        trap - EXIT
+        return 1
+    fi
+
+    local le_live_dir="/etc/letsencrypt/live/${primary_domain}"
+    if [ ! -f "${le_live_dir}/cert.pem" ] || [ ! -f "${le_live_dir}/privkey.pem" ]; then
+        # Phòng trường hợp certbot lưu dưới thư mục có hậu tố -0001
+        le_live_dir="$(ls -dt /etc/letsencrypt/live/${primary_domain}* 2>/dev/null | head -n1)"
+    fi
+
+    if [ -z "$le_live_dir" ] || [ ! -f "${le_live_dir}/cert.pem" ]; then
+        log_msg "ERROR" "Không tìm thấy file chứng chỉ sau khi chạy Certbot tại /etc/letsencrypt/live/${primary_domain}!"
+        cleanup_on_exit
+        trap - EXIT
+        return 1
+    fi
+
+    # Bước 3: Chuẩn bị thư mục /opt/zimbra/ssl/letsencrypt/<domain> và ghép ISRG Root X1 -> ca.pem
+    local zimbra_le_dir="${ZIMBRA_LE_BASE}/${primary_domain}"
+    log_msg "INFO" "[3/6] Đang chuẩn bị chứng chỉ tại ${zimbra_le_dir}..."
+    mkdir -p "$zimbra_le_dir"
+    rm -rf "${zimbra_le_dir:?}"/*
+    cp -fL "${le_live_dir}"/*.pem "${zimbra_le_dir}/"
+
+    # Sử dụng ISRG Root X1 chuẩn đi kèm trong gói (hoặc tải mới nếu không có)
+    local root_ca_file="${zimbra_le_dir}/isrgrootx1.pem.txt"
+    if [ -f "$BUILTIN_ISRG_ROOT" ]; then
+        cp -f "$BUILTIN_ISRG_ROOT" "$root_ca_file"
+    else
+        wget -q -T 10 https://letsencrypt.org/certs/isrgrootx1.pem.txt --no-check-certificate -O "$root_ca_file" 2>/dev/null || true
+    fi
+
+    # Đảm bảo xuống dòng chuẩn giữa các khối PEM khi ghép ca.pem
+    {
+        cat "$root_ca_file"
+        echo ""
+        cat "${zimbra_le_dir}/chain.pem"
+    } > "${zimbra_le_dir}/ca.pem"
+    chown -R zimbra:zimbra "$zimbra_le_dir" 2>/dev/null || true
+
+    # Bước 4: Verify chứng chỉ bằng zmcertmgr verifycrt comm
+    if [ -x /opt/zimbra/bin/zmcertmgr ]; then
+        log_msg "INFO" "[4/6] Đang kiểm tra tính hợp lệ của chứng chỉ (zmcertmgr verifycrt comm)..."
+        if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr verifycrt comm privkey.pem cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
+            log_msg "WARN" "Thử trích xuất riêng Intermediate CA từ chain.pem + ISRG Root X1 để tránh xung đột cross-root cũ..."
+            {
+                openssl x509 -in "${zimbra_le_dir}/chain.pem" 2>/dev/null
+                echo ""
+                cat "$root_ca_file"
+            } > "${zimbra_le_dir}/ca.pem"
+            chown zimbra:zimbra "${zimbra_le_dir}/ca.pem" 2>/dev/null || true
+
+            if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr verifycrt comm privkey.pem cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
+                log_msg "ERROR" "zmcertmgr verifycrt comm thất bại! Giữ nguyên SSL cũ và bật lại Zimbra Proxy."
+                cleanup_on_exit
+                trap - EXIT
+                return 1
+            fi
+        fi
+
+        # Bước 5: Backup SSL cũ & Deploy chứng chỉ mới
+        log_msg "INFO" "[5/6] Đang sao lưu SSL cũ và cài đặt chứng chỉ mới vào Zimbra (zmcertmgr deploycrt comm)..."
+        local backup_dir="${ZIMBRA_CERT_DIR}.bak.$(date '+%Y%m%d_%H%M%S')"
+        if [ -d "$ZIMBRA_CERT_DIR" ]; then
+            cp -a "$ZIMBRA_CERT_DIR" "$backup_dir" 2>/dev/null || true
+        fi
+        mkdir -p "$ZIMBRA_CERT_DIR"
+        cp -rf "${zimbra_le_dir}/privkey.pem" "$ZIMBRA_MAIN_KEY"
+        chown zimbra:zimbra "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
+        chmod 640 "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
+
+        if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr deploycrt comm cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
+            log_msg "ERROR" "zmcertmgr deploycrt comm thất bại! Đang khôi phục commercial.key cũ và bật lại Zimbra Proxy..."
+            if [ -f "${backup_dir}/commercial.key" ]; then
+                cp -af "${backup_dir}/commercial.key" "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
+            fi
+            cleanup_on_exit
+            trap - EXIT
+            return 1
+        fi
+
+        # Bước 6: Khởi động lại dịch vụ Zimbra
+        log_msg "INFO" "[6/6] Đang khởi động lại dịch vụ Zimbra (Chế độ: ${RESTART_MODE:-full})..."
+        PROXY_STOPPED_BY_SCRIPT=0
+        MAILBOXD_STOPPED_BY_SCRIPT=0
+        if [ "${RESTART_MODE}" = "services" ]; then
+            su - zimbra -c "zmproxyctl restart && zmmailboxdctl restart && zmmtactl restart" >> "${LOG_FILE}" 2>&1 || true
+        else
+            su - zimbra -c "zmcontrol restart" >> "${LOG_FILE}" 2>&1 || true
+        fi
+    else
+        log_msg "WARN" "Không tìm thấy /opt/zimbra/bin/zmcertmgr (Môi trường thử nghiệm). Đã lưu cert tại ${zimbra_le_dir}."
+        PROXY_STOPPED_BY_SCRIPT=0
+        MAILBOXD_STOPPED_BY_SCRIPT=0
+    fi
+
+    # Tự động tính toán lại ngày hẹn gia hạn kế tiếp dựa trên ngày hết hạn của chứng chỉ mới
+    calculate_and_apply_exact_schedule "normal"
+
+    rm -f "$LOCK_FILE" 2>/dev/null || true
+    trap - EXIT
+    log_msg "INFO" "HOÀN TẤT! Chứng chỉ SSL đã được cấp và cài đặt thành công cho: ${domains_to_process[*]}"
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# 8. XỬ LÝ KHI ĐẾN NGÀY HẸN TỰ ĐỘNG (CRON / SYSTEMD TIMER TRIGGER)
+# ------------------------------------------------------------------------------
+run_scheduled_renewal() {
+    load_config
+    local clean_selected
+    clean_selected="$(echo "${SELECTED_DOMAINS//,/ }" | xargs)"
+    if [ -z "$clean_selected" ]; then
+        log_msg "INFO" "Không có domain nào trong danh sách tự động (SELECTED_DOMAINS). Bỏ qua."
+        return 0
+    fi
+
+    # Kiểm tra xem chứng chỉ đã được gia hạn bởi tiến trình song song (Timer/Cron) vừa chạy trước đó chưa
+    local need_renew=0
+    local before_days="${RENEW_BEFORE_DAYS:-5}"
+    [[ "$before_days" =~ ^[0-9]+$ ]] || before_days=5
+    local d cf dl
+    for d in $clean_selected; do
+        cf="$(find_cert_file_for_domain "$d" || true)"
+        if [ -z "$cf" ] || [ ! -f "$cf" ]; then
+            need_renew=1
+            break
+        fi
+        dl="$(get_cert_days_left "$cf")"
+        if [ "$dl" -le "$before_days" ]; then
+            need_renew=1
+            break
+        fi
+    done
+
+    if [ "$need_renew" -eq 0 ]; then
+        log_msg "INFO" "Chứng chỉ của (${clean_selected}) hiện vẫn còn hạn > ${before_days} ngày. Cập nhật lại lịch hẹn đích danh."
+        calculate_and_apply_exact_schedule "normal"
+        return 0
+    fi
+
+    log_msg "INFO" "Kích hoạt gia hạn tự động theo lịch hẹn cho: ${clean_selected}"
+    renew_and_deploy_domains "$clean_selected" "false"
+    local rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
+        [ "$rc" -eq 0 ] && log_msg "INFO" "Gia hạn tự động thành công. Đã cập nhật ngày hẹn cho chu kỳ tiếp theo."
+        return 0
+    else
+        log_msg "ERROR" "Gia hạn tự động gặp sự cố. Tự động đặt lịch thử lại vào ngày mai lúc ${SCHEDULE_TIME}."
+        calculate_and_apply_exact_schedule "retry-tomorrow"
+        return 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 9. GIAO DIỆN MENU ĐỒ HỌA TRONG SSH TERMINAL (TUI: WHIPTAIL / DIALOG / ANSI)
+# ------------------------------------------------------------------------------
+get_dialog_bin() {
+    if command -v whiptail >/dev/null 2>&1; then
+        echo "whiptail"
+    elif command -v dialog >/dev/null 2>&1; then
+        echo "dialog"
+    else
+        echo ""
+    fi
+}
+
+build_header_summary() {
+    load_config
+    local zh
+    zh="$(get_zimbra_hostname)"
+    local main_cert
+    main_cert="$(find_cert_file_for_domain "$zh" || true)"
+    local issuer="Chưa có SSL"
+    local exp_date="Chưa có"
+    local days_left="N/A"
+    if [ -n "$main_cert" ] && [ -f "$main_cert" ]; then
+        issuer="$(get_cert_issuer_short "$main_cert")"
+        exp_date="$(get_cert_expiry_date_formatted "$main_cert")"
+        days_left="$(get_cert_days_left "$main_cert") ngày"
+    fi
+    local sel_text="${SELECTED_DOMAINS:-Chưa chọn domain nào}"
+    local next_sched="${NEXT_SCHEDULED_DATE:-Chưa đặt lịch}"
+
+    cat <<EOF
+Máy chủ Zimbra   : ${zh}
+Chứng chỉ SSL    : ${issuer} (Hết hạn: ${exp_date} | Còn lại: ${days_left})
+Domain Tự động   : ${sel_text}
+Chu kỳ cài đặt   : Tự gia hạn trước khi hết hạn ${RENEW_BEFORE_DAYS} ngày (lúc ${SCHEDULE_TIME})
+NGÀY HẸN KẾ TIẾP : ${next_sched}
+EOF
+}
+
+tui_show_ssl_info() {
+    local dlg
+    dlg="$(get_dialog_bin)"
+    load_config
+    local zh
+    zh="$(get_zimbra_hostname)"
+    local cert_f
+    cert_f="$(find_cert_file_for_domain "$zh" || true)"
+
+    local info_text=""
+    info_text+="1. THÔNG TIN MÁY CHỦ & CHỨNG CHỈ CHÍNH:\n"
+    info_text+="   • Zimbra Hostname : ${zh}\n"
+    info_text+="   • Dịch vụ Zimbra  : $(get_zimbra_services_status)\n"
+    if [ -n "$cert_f" ] && [ -f "$cert_f" ]; then
+        local iss subj start_d end_d dleft sans
+        iss="$(openssl x509 -in "$cert_f" -noout -issuer 2>/dev/null | sed 's/^issuer=//')"
+        subj="$(openssl x509 -in "$cert_f" -noout -subject 2>/dev/null | sed 's/^subject=//')"
+        start_d="$(openssl x509 -in "$cert_f" -noout -startdate 2>/dev/null | cut -d= -f2)"
+        end_d="$(get_cert_expiry_date_formatted "$cert_f")"
+        dleft="$(get_cert_days_left "$cert_f")"
+        sans="$(get_cert_sans "$cert_f" || echo 'N/A')"
+        info_text+="   • Đường dẫn Cert  : ${cert_f}\n"
+        info_text+="   • Nhà phát hành   : $(get_cert_issuer_short "$cert_f") (${iss})\n"
+        info_text+="   • Chủ thể (CN)    : ${subj}\n"
+        info_text+="   • Ngày cấp        : ${start_d}\n"
+        info_text+="   • Ngày hết hạn    : ${end_d} (Còn lại: ${dleft} ngày)\n"
+        info_text+="   • Danh sách SAN   : ${sans}\n"
+    else
+        info_text+="   • Trạng thái      : Chưa tìm thấy chứng chỉ SSL trên máy chủ.\n"
+    fi
+
+    info_text+="\n2. LỊCH HẸN GIA HẠN TỰ ĐỘNG:\n"
+    info_text+="   • Domain đã chọn  : ${SELECTED_DOMAINS:-Chưa chọn}\n"
+    info_text+="   • Cấu hình        : Gia hạn trước ${RENEW_BEFORE_DAYS} ngày lúc ${SCHEDULE_TIME}\n"
+    info_text+="   • Ngày hẹn kế tiếp: ${NEXT_SCHEDULED_DATE:-Chưa đặt lịch}\n"
+
+    info_text+="\n3. TRẠNG THÁI TỪNG DOMAIN TRÊN ZIMBRA:\n"
+    local server_ips
+    server_ips="$(get_server_ips)"
+    local doms
+    mapfile -t doms < <(discover_zimbra_domains)
+    local d dc diss ddays ddns dmode
+    for d in "${doms[@]}"; do
+        [ -n "$d" ] || continue
+        dc="$(find_cert_file_for_domain "$d" || true)"
+        if [ -n "$dc" ] && [ -f "$dc" ]; then
+            diss="$(get_cert_issuer_short "$dc")"
+            ddays="Còn $(get_cert_days_left "$dc")d"
+        else
+            diss="Chưa có SSL"
+            ddays="-"
+        fi
+        ddns="$(check_domain_dns_status "$d" "$server_ips" || true)"
+        if is_domain_selected "$d"; then
+            dmode="[TỰ ĐỘNG]"
+        elif [ -n "$dc" ] && is_commercial_paid_cert "$dc"; then
+            dmode="[SSL MUA - BẢO VỆ]"
+        else
+            dmode="[KHÔNG CHỌN]"
+        fi
+        info_text+="   • ${d} | ${diss} (${ddays}) | DNS: ${ddns} | ${dmode}\n"
+    done
+
+    if [ -n "$dlg" ]; then
+        "$dlg" --title "1. THÔNG TIN CHI TIẾT CHỨNG CHỈ SSL & DOMAIN ZIMBRA" \
+            --scrolltext --msgbox "$(printf '%b' "$info_text")" 24 88
+    else
+        echo -e "\n==================== THÔNG TIN CHI TIẾT SSL ===================="
+        printf '%b\n' "$info_text"
+        read -r -p "Nhấn Enter để quay lại Menu..."
+    fi
+}
+
+tui_select_and_act_domains() {
+    local dlg
+    dlg="$(get_dialog_bin)"
+    load_config
+
+    local server_ips
+    server_ips="$(get_server_ips)"
+    local doms
+    mapfile -t doms < <(discover_zimbra_domains)
+
+    if [ ${#doms[@]} -eq 0 ]; then
+        local manual_d=""
+        if [ -n "$dlg" ]; then
+            manual_d="$("$dlg" --title "Nhập tên miền" --inputbox "Không tự quét được domain từ Zimbra. Vui lòng nhập tên miền (vd: mail.domain.com):" 10 70 3>&1 1>&2 2>&3)" || return 0
+        else
+            read -r -p "Nhập tên miền (vd: mail.domain.com): " manual_d
+        fi
+        [ -n "$manual_d" ] || return 0
+        save_config_value "EXTRA_DOMAINS" "$manual_d"
+        mapfile -t doms < <(discover_zimbra_domains)
+    fi
+
+    local checklist_args=()
+    local d dc diss ddays ddns state label
+    for d in "${doms[@]}"; do
+        [ -n "$d" ] || continue
+        dc="$(find_cert_file_for_domain "$d" || true)"
+        if [ -n "$dc" ] && [ -f "$dc" ]; then
+            diss="$(get_cert_issuer_short "$dc")"
+            ddays="Còn $(get_cert_days_left "$dc") ngày"
+        else
+            diss="Chưa có SSL"
+            ddays="Chưa cấp"
+        fi
+        ddns="$(check_domain_dns_status "$d" "$server_ips" || true)"
+
+        state="OFF"
+        if is_domain_selected "$d"; then
+            state="ON"
+        fi
+        if [ -n "$dc" ] && is_commercial_paid_cert "$dc"; then
+            label="SSL MUA (${diss} - ${ddays}) [BẢO VỆ]"
+            # Mặc định bỏ tích cho domain có SSL mua để bảo vệ
+            if [ "${PROTECT_COMMERCIAL_SSL}" = "true" ] && ! is_domain_selected "$d"; then
+                state="OFF"
+            fi
+        else
+            label="${diss} (${ddays}) | DNS:${ddns}"
+        fi
+        checklist_args+=("$d" "$label" "$state")
+    done
+
+    local chosen_raw=""
+    if [ -n "$dlg" ]; then
+        chosen_raw="$("$dlg" --title "2. CHỌN DOMAIN [X] CẦN GIA HẠN NGAY HOẶC ĐƯA VÀO LỊCH TỰ ĐỘNG" \
+            --checklist "Dùng phím [SPACE] để Tích chọn [X] tên miền (Domain không tích [ ] sẽ KHÔNG thực hiện).\nSau đó bấm [Enter] để chọn Gia hạn ngay hoặc Thêm vào lịch tự động:" \
+            22 90 10 \
+            "${checklist_args[@]}" 3>&1 1>&2 2>&3)" || return 0
+    else
+        echo -e "\n--- DANH SÁCH DOMAIN TRÊN ZIMBRA ---"
+        local idx=1
+        for d in "${doms[@]}"; do
+            echo "  [$idx] $d"
+            idx=$((idx + 1))
+        done
+        read -r -p "Nhập tên miền cần chọn (cách nhau bởi dấu cách, để trống để hủy): " chosen_raw
+    fi
+
+    local chosen_clean
+    chosen_clean="$(echo "$chosen_raw" | tr -d '"' | xargs)"
+
+    if [ -z "$chosen_clean" ]; then
+        if [ -n "$dlg" ]; then
+            if "$dlg" --title "Không có tên miền nào được tích chọn [X]" \
+                --yesno "Anh đang để trống tất cả tên miền [ ].\n\nAnh có muốn:\n- Chọn <Yes> để TẮT lịch tự động gia hạn (Không tự động gia hạn domain nào)\n- Chọn <No> để quay lại?" 13 76; then
+                save_config_value "SELECTED_DOMAINS" ""
+                calculate_and_apply_exact_schedule "normal"
+                "$dlg" --title "Đã cập nhật" --msgbox "Đã xóa danh sách tự động. Hệ thống sẽ không tự động gia hạn domain nào." 9 70
+            fi
+        fi
+        return 0
+    fi
+
+    # Hộp thoại 2 lựa chọn đơn giản theo đúng yêu cầu của anh
+    local action_choice=""
+    if [ -n "$dlg" ]; then
+        action_choice="$("$dlg" --title "CHỌN HÀNH ĐỘNG CHO DOMAIN ĐÃ TÍCH [X]" \
+            --menu "Tên miền đã chọn: ${chosen_clean}\n(Các tên miền không chọn sẽ không thực hiện)\n\nAnh muốn thực hiện thao tác nào?" \
+            16 82 3 \
+            "1" "Gia hạn chứng chỉ ngay (Chạy cấp/gia hạn SSL ngay lập tức)" \
+            "2" "Thêm vào lịch gia hạn tự động (Tự kích hoạt theo ngày hết hạn SSL)" \
+            "3" "Quay lại" 3>&1 1>&2 2>&3)" || return 0
+    else
+        echo -e "\nTên miền đã chọn: ${chosen_clean}"
+        echo "  1) Gia hạn chứng chỉ ngay"
+        echo "  2) Thêm vào lịch gia hạn tự động"
+        echo "  3) Quay lại"
+        read -r -p "Chọn [1-3]: " action_choice
+    fi
+
+    case "$action_choice" in
+        1)
+            echo -e "\n=================================================================="
+            echo "ĐANG THỰC HIỆN CẤP / GIA HẠN SSL NGAY CHO: ${chosen_clean}"
+            echo "=================================================================="
+            if renew_and_deploy_domains "$chosen_clean" "false"; then
+                if [ -n "$dlg" ]; then
+                    "$dlg" --title "THÀNH CÔNG" \
+                        --msgbox "Đã cấp và cài đặt SSL thành công cho:\n${chosen_clean}\n\nChi tiết đã được ghi vào ${LOG_FILE}." 12 74
+                else
+                    read -r -p "Hoàn tất! Nhấn Enter để tiếp tục..."
+                fi
+            else
+                if [ -n "$dlg" ]; then
+                    "$dlg" --title "CÓ LỖI XẢY RA" \
+                        --msgbox "Quá trình cấp/gia hạn SSL gặp sự cố (Zimbra Proxy đã được tự động bật lại).\nVui lòng xem Mục 5 (Nhật ký Log) để biết chi tiết." 12 76
+                else
+                    read -r -p "Có lỗi xảy ra! Nhấn Enter để tiếp tục..."
+                fi
+            fi
+            ;;
+        2)
+            save_config_value "SELECTED_DOMAINS" "$chosen_clean"
+            calculate_and_apply_exact_schedule "normal"
+            load_config
+            if [ -n "$dlg" ]; then
+                "$dlg" --title "ĐÃ KÍCH HOẠT LỊCH GIA HẠN TỰ ĐỘNG" \
+                    --msgbox "Đã lưu danh sách Domain tự động:\n  • ${chosen_clean}\n\n• Quy tắc: Gia hạn trước khi hết hạn ${RENEW_BEFORE_DAYS} ngày (lúc ${SCHEDULE_TIME})\n• NGÀY HẸN GIA HẠN KẾ TIẾP: ${NEXT_SCHEDULED_DATE}\n\n(Các domain không chọn sẽ không thực hiện. Hệ thống chỉ chạy đúng ngày hẹn trên, không quét liên tục hàng ngày)." 15 80
+            else
+                echo "Đã kích hoạt lịch tự động! Ngày hẹn kế tiếp: ${NEXT_SCHEDULED_DATE}"
+                read -r -p "Nhấn Enter để tiếp tục..."
+            fi
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+tui_configure_schedule() {
+    local dlg
+    dlg="$(get_dialog_bin)"
+    load_config
+
+    local new_time="${SCHEDULE_TIME:-02:30}"
+    local new_before="${RENEW_BEFORE_DAYS:-5}"
+
+    if [ -n "$dlg" ]; then
+        new_time="$("$dlg" --title "3. CÀI ĐẶT GIỜ GIA HẠN TRONG NGÀY (HH:MM)" \
+            --inputbox "1. Nhập giờ thực hiện gia hạn trong ngày (Định dạng 24h HH:MM, nên chọn ban đêm):" \
+            11 74 "${SCHEDULE_TIME:-02:30}" 3>&1 1>&2 2>&3)" || return 0
+
+        if ! [[ "$new_time" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+            "$dlg" --title "Lỗi định dạng" --msgbox "Giờ không hợp lệ! Vui lòng nhập theo định dạng HH:MM (ví dụ: 02:30 hoặc 23:45)." 9 70
+            return 0
+        fi
+
+        new_before="$("$dlg" --title "3. CÀI ĐẶT SỐ NGÀY GIA HẠN TRƯỚC KHI HẾT HẠN" \
+            --inputbox "2. Tự động gia hạn trước khi chứng chỉ hết hạn bao nhiêu ngày?\n(Ví dụ: nhập 5 -> Nếu chứng chỉ còn 60 ngày, sau 55 ngày nữa tức còn 5 ngày trước khi hết hạn, hệ thống sẽ tự kích hoạt đúng vào ngày đó mà không quét hàng ngày):" \
+            13 78 "${RENEW_BEFORE_DAYS:-5}" 3>&1 1>&2 2>&3)" || return 0
+
+        if ! [[ "$new_before" =~ ^[0-9]+$ ]] || [ "$new_before" -lt 1 ] || [ "$new_before" -gt 85 ]; then
+            "$dlg" --title "Lỗi giá trị" --msgbox "Số ngày phải nằm trong khoảng từ 1 đến 85 ngày." 9 65
+            return 0
+        fi
+    else
+        read -r -p "1. Nhập giờ chạy (HH:MM) [${SCHEDULE_TIME}]: " input_t
+        [ -n "$input_t" ] && new_time="$input_t"
+        read -r -p "2. Gia hạn trước khi hết hạn bao nhiêu ngày (1-85) [${RENEW_BEFORE_DAYS}]: " input_b
+        [ -n "$input_b" ] && new_before="$input_b"
+    fi
+
+    save_config_value "SCHEDULE_TIME" "$new_time"
+    save_config_value "RENEW_BEFORE_DAYS" "$new_before"
+    calculate_and_apply_exact_schedule "normal"
+    load_config
+
+    if [ -n "$dlg" ]; then
+        "$dlg" --title "ĐÃ LƯU & CẬP NHẬT LỊCH HẸN" \
+            --msgbox "Đã lưu cấu hình lịch tự động gia hạn:\n\n• Giờ thực hiện             : ${SCHEDULE_TIME}\n• Gia hạn trước khi hết hạn : ${RENEW_BEFORE_DAYS} ngày\n• Domain đang bật tự động   : ${SELECTED_DOMAINS:-Chưa chọn (Vào Mục 2 để chọn)}\n• NGÀY HẸN GIA HẠN KẾ TIẾP  : ${NEXT_SCHEDULED_DATE}" 14 78
+    else
+        echo "Đã cập nhật! Ngày hẹn kế tiếp: ${NEXT_SCHEDULED_DATE}"
+        read -r -p "Nhấn Enter để tiếp tục..."
+    fi
+}
+
+tui_advanced_settings() {
+    local dlg
+    dlg="$(get_dialog_bin)"
+    while true; do
+        load_config
+        local choice=""
+        if [ -n "$dlg" ]; then
+            choice="$("$dlg" --title "4. CẤU HÌNH NÂNG CAO & BẢO VỆ SSL MUA" \
+                --menu "Chọn thông số cần thay đổi:" 18 84 7 \
+                "1" "Bảo vệ SSL Mua trả phí (PROTECT_COMMERCIAL_SSL): ${PROTECT_COMMERCIAL_SSL}" \
+                "2" "Kiểm tra DNS trước khi chạy Certbot            : ${VERIFY_DNS_BEFORE_CERTBOT}" \
+                "3" "Tự động quét thêm tiền tố mail.<domain>        : ${DISCOVER_MAIL_PREFIX}" \
+                "4" "Chế độ khởi động lại Zimbra (full / services)  : ${RESTART_MODE}" \
+                "5" "Thêm/Sửa Domain phụ ngoài danh sách (EXTRA)    : ${EXTRA_DOMAINS:-Trống}" \
+                "6" "Email nhận cảnh báo Let's Encrypt              : ${ADMIN_EMAIL:-Tự động}" \
+                "0" "Quay lại Menu chính" 3>&1 1>&2 2>&3)" || return 0
+        else
+            echo -e "\n--- CẤU HÌNH NÂNG CAO ---"
+            echo "1) PROTECT_COMMERCIAL_SSL : ${PROTECT_COMMERCIAL_SSL}"
+            echo "2) VERIFY_DNS_BEFORE_CERTBOT: ${VERIFY_DNS_BEFORE_CERTBOT}"
+            echo "3) DISCOVER_MAIL_PREFIX   : ${DISCOVER_MAIL_PREFIX}"
+            echo "4) RESTART_MODE           : ${RESTART_MODE}"
+            echo "5) EXTRA_DOMAINS          : ${EXTRA_DOMAINS}"
+            echo "6) ADMIN_EMAIL            : ${ADMIN_EMAIL}"
+            echo "0) Quay lại"
+            read -r -p "Chọn [0-6]: " choice
+        fi
+
+        case "$choice" in
+            1)
+                if [ "${PROTECT_COMMERCIAL_SSL}" = "true" ]; then
+                    save_config_value "PROTECT_COMMERCIAL_SSL" "false"
+                else
+                    save_config_value "PROTECT_COMMERCIAL_SSL" "true"
+                fi
+                ;;
+            2)
+                if [ "${VERIFY_DNS_BEFORE_CERTBOT}" = "true" ]; then
+                    save_config_value "VERIFY_DNS_BEFORE_CERTBOT" "false"
+                else
+                    save_config_value "VERIFY_DNS_BEFORE_CERTBOT" "true"
+                fi
+                ;;
+            3)
+                if [ "${DISCOVER_MAIL_PREFIX}" = "true" ]; then
+                    save_config_value "DISCOVER_MAIL_PREFIX" "false"
+                else
+                    save_config_value "DISCOVER_MAIL_PREFIX" "true"
+                fi
+                ;;
+            4)
+                if [ "${RESTART_MODE}" = "full" ]; then
+                    save_config_value "RESTART_MODE" "services"
+                else
+                    save_config_value "RESTART_MODE" "full"
+                fi
+                ;;
+            5)
+                local new_extra=""
+                if [ -n "$dlg" ]; then
+                    new_extra="$("$dlg" --title "Thêm Domain phụ (EXTRA_DOMAINS)" \
+                        --inputbox "Nhập các tên miền phụ cách nhau bởi dấu cách:" 10 74 "${EXTRA_DOMAINS}" 3>&1 1>&2 2>&3)" || continue
+                else
+                    read -r -p "Nhập EXTRA_DOMAINS: " new_extra
+                fi
+                save_config_value "EXTRA_DOMAINS" "$new_extra"
+                ;;
+            6)
+                local new_mail=""
+                if [ -n "$dlg" ]; then
+                    new_mail="$("$dlg" --title "Email nhận thông báo Let's Encrypt" \
+                        --inputbox "Nhập địa chỉ Email (Để trống sẽ tự dùng admin@domain):" 10 74 "${ADMIN_EMAIL}" 3>&1 1>&2 2>&3)" || continue
+                else
+                    read -r -p "Nhập ADMIN_EMAIL: " new_mail
+                fi
+                save_config_value "ADMIN_EMAIL" "$new_mail"
+                ;;
+            0|*)
+                return 0
+                ;;
+        esac
+    done
+}
+
+tui_view_logs() {
+    local dlg
+    dlg="$(get_dialog_bin)"
+    load_config
+    local lf="${LOG_FILE:-/var/log/zimbra-auto-ssl.log}"
+    local content="Chưa có dữ liệu log tại ${lf}."
+    if [ -f "$lf" ]; then
+        content="$(tail -n 80 "$lf")"
+    fi
+    if [ -n "$dlg" ]; then
+        "$dlg" --title "5. NHẬT KÝ HOẠT ĐỘNG (${lf})" --scrolltext --msgbox "$content" 24 88
+    else
+        echo -e "\n==================== LOG (${lf}) ===================="
+        echo "$content"
+        read -r -p "Nhấn Enter để quay lại..."
+    fi
+}
+
+run_tui_main() {
+    local dlg
+    dlg="$(get_dialog_bin)"
+    while true; do
+        local summary
+        summary="$(build_header_summary)"
+        local choice=""
+        if [ -n "$dlg" ]; then
+            choice="$("$dlg" --title "ZIMBRA AUTO-SSL MANAGER v${VERSION}" \
+                --menu "${summary}\n------------------------------------------------------------------------------\nChọn chức năng:" \
+                22 86 6 \
+                "1" "Xem thông tin chi tiết chứng chỉ SSL & Trạng thái dịch vụ Zimbra" \
+                "2" "Chọn Domain [X] -> Gia hạn chứng chỉ ngay HOẶC Thêm vào lịch tự động" \
+                "3" "Cài đặt Lịch tự động (Giờ HH:MM & Gia hạn trước bao nhiêu ngày)" \
+                "4" "Cấu hình nâng cao (Bảo vệ SSL Mua, Kiểm tra DNS, Chế độ Restart)" \
+                "5" "Xem Nhật ký hoạt động (Log file)" \
+                "0" "Thoát (Exit)" 3>&1 1>&2 2>&3)" || exit 0
+        else
+            echo -e "\n================ ZIMBRA AUTO-SSL MANAGER v${VERSION} ================"
+            echo "$summary"
+            echo "--------------------------------------------------------------------"
+            echo "  1) Xem thông tin chi tiết chứng chỉ SSL & Trạng thái dịch vụ Zimbra"
+            echo "  2) Chọn Domain [X] -> Gia hạn chứng chỉ ngay HOẶC Thêm vào lịch tự động"
+            echo "  3) Cài đặt Lịch tự động (Giờ HH:MM & Gia hạn trước bao nhiêu ngày)"
+            echo "  4) Cấu hình nâng cao (Bảo vệ SSL Mua, Kiểm tra DNS, Chế độ Restart)"
+            echo "  5) Xem Nhật ký hoạt động (Log file)"
+            echo "  0) Thoát"
+            read -r -p "Chọn chức năng [0-5]: " choice
+        fi
+
+        case "$choice" in
+            1) tui_show_ssl_info ;;
+            2) tui_select_and_act_domains ;;
+            3) tui_configure_schedule ;;
+            4) tui_advanced_settings ;;
+            5) tui_view_logs ;;
+            0|*) exit 0 ;;
+        esac
+    done
+}
+
+# ------------------------------------------------------------------------------
+# 10. XỬ LÝ THAM SỐ DÒNG LỆNH (CLI)
+# ------------------------------------------------------------------------------
+print_help() {
+    cat <<EOF
+Zimbra Auto-SSL Manager v${VERSION}
+Cách dùng:
+  zimbra-auto-ssl                         Mở giao diện Menu đồ họa tương tác (TUI)
+  zimbra-auto-ssl ui                      Mở giao diện Menu đồ họa tương tác (TUI)
+  zimbra-auto-ssl status                  Xem trạng thái SSL, danh sách domain và ngày hẹn kế tiếp
+  zimbra-auto-ssl list-domains            Liệt kê tất cả domain quét được trên Zimbra & trạng thái DNS
+  zimbra-auto-ssl renew -d dom1,dom2      Cấp / Gia hạn SSL ngay lập tức cho domain chỉ định
+  zimbra-auto-ssl auto-add -d dom1,dom2   Thêm domain vào lịch tự động gia hạn theo ngày hết hạn
+  zimbra-auto-ssl set-schedule --time HH:MM --before-days N
+                                          Cài đặt giờ chạy và số ngày gia hạn trước khi hết hạn
+  zimbra-auto-ssl apply-schedule          Tính toán lại ngày hẹn kế tiếp từ chứng chỉ hiện tại
+  zimbra-auto-ssl cron-trigger            Lệnh gọi tự động từ Cron / Systemd Timer khi đến ngày hẹn
+  zimbra-auto-ssl install-deps            Cài đặt các gói phụ thuộc (certbot, openssl, whiptail...)
+EOF
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    ""|"ui"|"menu")
+        run_tui_main
+        ;;
+    "status")
+        build_header_summary
+        ;;
+    "list-domains")
+        server_ips="$(get_server_ips)"
+        printf "%-32s | %-20s | %-12s | %-15s\n" "DOMAIN" "LOẠI SSL" "CÒN HẠN" "TRẠNG THÁI"
+        printf -- "----------------------------------------------------------------------------------------\n"
+        while IFS= read -r dom; do
+            [ -n "$dom" ] || continue
+            cf="$(find_cert_file_for_domain "$dom" || true)"
+            if [ -n "$cf" ] && [ -f "$cf" ]; then
+                iss="$(get_cert_issuer_short "$cf")"
+                dl="$(get_cert_days_left "$cf") ngày"
+            else
+                iss="Chưa có SSL"
+                dl="-"
+            fi
+            if is_domain_selected "$dom"; then
+                st="TỰ ĐỘNG [X]"
+            elif [ -n "$cf" ] && is_commercial_paid_cert "$cf"; then
+                st="SSL MUA (BẢO VỆ)"
+            else
+                st="KHÔNG CHỌN [ ]"
+            fi
+            printf "%-32s | %-20s | %-12s | %-15s\n" "$dom" "$iss" "$dl" "$st"
+        done < <(discover_zimbra_domains)
+        ;;
+    "renew"|"--force"|"force")
+        shift || true
+        target_doms=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -d|--domains)
+                    target_doms="$2"
+                    shift 2
+                    ;;
+                *)
+                    target_doms="${target_doms} $1"
+                    shift
+                    ;;
+            esac
+        done
+        load_config
+        if [ -z "$(echo "$target_doms" | xargs)" ]; then
+            target_doms="${SELECTED_DOMAINS}"
+        fi
+        if [ -z "$(echo "$target_doms" | xargs)" ]; then
+            target_doms="$(get_zimbra_hostname)"
+        fi
+        renew_and_deploy_domains "$target_doms" "false"
+        ;;
+    "auto-add")
+        shift || true
+        add_doms=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -d|--domains)
+                    add_doms="$2"
+                    shift 2
+                    ;;
+                *)
+                    add_doms="${add_doms} $1"
+                    shift
+                    ;;
+            esac
+        done
+        add_doms="$(echo "${add_doms//,/ }" | xargs)"
+        if [ -z "$add_doms" ]; then
+            echo "Lỗi: Vui lòng chỉ định tên miền (ví dụ: zimbra-auto-ssl auto-add -d mail.domain.com)"
+            exit 1
+        fi
+        save_config_value "SELECTED_DOMAINS" "$add_doms"
+        calculate_and_apply_exact_schedule "normal"
+        load_config
+        echo "Đã thêm vào lịch tự động: ${SELECTED_DOMAINS}"
+        echo "Ngày hẹn gia hạn kế tiếp: ${NEXT_SCHEDULED_DATE}"
+        ;;
+    "set-schedule")
+        shift || true
+        load_config
+        t_val="${SCHEDULE_TIME}"
+        b_val="${RENEW_BEFORE_DAYS}"
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --time|-t)
+                    t_val="$2"
+                    shift 2
+                    ;;
+                --before-days|-b)
+                    b_val="$2"
+                    shift 2
+                    ;;
+                *)
+                    shift
+                    ;;
+            esac
+        done
+        save_config_value "SCHEDULE_TIME" "$t_val"
+        save_config_value "RENEW_BEFORE_DAYS" "$b_val"
+        calculate_and_apply_exact_schedule "normal"
+        load_config
+        echo "Đã cập nhật lịch: Giờ chạy=${SCHEDULE_TIME}, Trước khi hết hạn=${RENEW_BEFORE_DAYS} ngày."
+        echo "Ngày hẹn kế tiếp: ${NEXT_SCHEDULED_DATE}"
+        ;;
+    "apply-schedule")
+        calculate_and_apply_exact_schedule "normal"
+        ;;
+    "cron-trigger"|"run")
+        run_scheduled_renewal
+        ;;
+    "install-deps")
+        ensure_dependencies
+        ;;
+    "-h"|"--help"|"help")
+        print_help
+        ;;
+    *)
+        print_help
+        exit 1
+        ;;
+esac

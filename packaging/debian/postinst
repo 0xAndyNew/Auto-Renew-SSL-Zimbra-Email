@@ -1,0 +1,31 @@
+#!/bin/bash
+set -e
+
+chmod 755 /usr/sbin/zimbra-auto-ssl
+ln -sf /usr/sbin/zimbra-auto-ssl /usr/bin/zimbra-auto-ssl 2>/dev/null || true
+chmod 644 /etc/zimbra-auto-ssl/config.conf 2>/dev/null || true
+chmod 644 /usr/share/zimbra-auto-ssl/isrgrootx1.pem 2>/dev/null || true
+chmod 644 /etc/cron.d/zimbra-auto-ssl 2>/dev/null || true
+chmod 644 /etc/logrotate.d/zimbra-auto-ssl 2>/dev/null || true
+
+touch /var/log/zimbra-auto-ssl.log 2>/dev/null || true
+chmod 640 /var/log/zimbra-auto-ssl.log 2>/dev/null || true
+
+# Tự động kiểm tra và cài đặt certbot nếu chưa có trên máy
+if ! command -v certbot >/dev/null 2>&1; then
+    echo "[zimbra-auto-ssl] Dang kiem tra va cai dat certbot..."
+    /usr/sbin/zimbra-auto-ssl install-deps >/dev/null 2>&1 || true
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+echo "======================================================================"
+echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.0"
+echo "----------------------------------------------------------------------"
+echo " • Gõ lệnh:  zimbra-auto-ssl          -> Mở Giao diện Menu đồ họa TUI"
+echo " • Gõ lệnh:  zimbra-auto-ssl status   -> Xem thông tin SSL & Lịch hẹn"
+echo "======================================================================"
+
+exit 0

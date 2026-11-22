@@ -1,0 +1,26 @@
+#!/bin/bash
+## letsencrypt-zimbra-hostname
+## Dành cho VPS default SLL
+## certbot certonly --standalone -d mail.domain.com -d mail.domain2.com -d mail.domain3.com
+
+#install certbot-nếu cài rồi có thể xóa chua cài gì thì cài certbot
+#yum install epel-release -y
+#yum install certbot -y
+
+#renew or register SSL
+
+su - zimbra -c "zmproxyctl stop"
+certbot certonly --standalone -d mail.vietnam24h.pro 
+#mkdir -p /opt/zimbra/ssl/letsencrypt/mail.vietnam24h.pro    * nếu tồn tại rồi thì not còn ko thì tạo *
+rm -rf  /opt/zimbra/ssl/letsencrypt/mail.vietnam24h.pro/*
+cp /etc/letsencrypt/live/mail.vietnam24h.pro/*.pem /opt/zimbra/ssl/letsencrypt/mail.vietnam24h.pro/
+chown -R zimbra:zimbra /opt/zimbra/ssl/letsencrypt/mail.vietnam24h.pro
+sudo -i -u zimbra bash << EOF
+cd /opt/zimbra/ssl/letsencrypt/mail.vietnam24h.pro/
+wget https://letsencrypt.org/certs/isrgrootx1.pem.txt --no-check-certificate
+cat isrgrootx1.pem.txt chain.pem>>ca.pem
+/opt/zimbra/bin/zmcertmgr verifycrt comm privkey.pem cert.pem ca.pem
+cp -rf privkey.pem /opt/zimbra/ssl/zimbra/commercial/commercial.key
+/opt/zimbra/bin/zmcertmgr deploycrt comm cert.pem ca.pem
+zmcontrol restart
+EOF

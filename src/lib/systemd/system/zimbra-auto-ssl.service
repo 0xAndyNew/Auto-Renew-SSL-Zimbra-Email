@@ -1,0 +1,11 @@
+[Unit]
+Description=Zimbra Auto-SSL Certificate Renewal Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/sbin/zimbra-auto-ssl cron-trigger
+StandardOutput=append:/var/log/zimbra-auto-ssl.log
+StandardError=append:/var/log/zimbra-auto-ssl.log

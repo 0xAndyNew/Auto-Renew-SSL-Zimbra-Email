@@ -1,0 +1,7 @@
+# ==============================================================================
+# ZIMBRA AUTO-SSL TARGET-DATE SCHEDULE
+# File này sẽ được tự động cập nhật ngày hẹn chính xác (Expiry Date - N ngày)
+# khi chọn Domain tự động trong giao diện: zimbra-auto-ssl
+# ==============================================================================
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin

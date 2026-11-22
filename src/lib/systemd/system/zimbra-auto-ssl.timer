@@ -1,0 +1,11 @@
+[Unit]
+Description=Zimbra Auto-SSL Target-Date Renewal Timer
+
+[Timer]
+# OnCalendar sẽ được zimbra-auto-ssl tự động cập nhật theo đúng Ngày hết hạn - N ngày
+OnCalendar=2099-01-01 02:30:00
+Persistent=true
+Unit=zimbra-auto-ssl.service
+
+[Install]
+WantedBy=timers.target
