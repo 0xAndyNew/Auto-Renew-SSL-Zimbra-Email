@@ -58,10 +58,15 @@ Khi vào **Mục 2**, tích chọn `[X]` vào tên miền cần xử lý và nh�
 
 ## Hướng dẫn Cài đặt Nhanh (`.deb` & `.rpm`)
 
-Các gói cài đặt đã được đóng gói sẵn trong thư mục [`dist/`](dist/):
+Anh có thể tải trực tiếp file cài đặt từ mục **[GitHub Releases (v1.0.0)](https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/tag/v1.0.0)** bằng lệnh `wget` hoặc clone từ thư mục [`dist/`](dist/):
 
 ### 1. Trên Ubuntu / Debian (`.deb`)
 ```bash
+# Cách 1: Tải trực tiếp file .deb từ GitHub Releases (Khuyên dùng)
+wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.0/zimbra-auto-ssl_1.0.0_all.deb
+sudo dpkg -i zimbra-auto-ssl_1.0.0_all.deb
+
+# Cách 2: Hoặc cài từ Git Clone
 git clone https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email.git
 cd Auto-Renew-SSL-Zimbra-Email
 sudo dpkg -i dist/zimbra-auto-ssl_1.0.0_all.deb
@@ -69,6 +74,11 @@ sudo dpkg -i dist/zimbra-auto-ssl_1.0.0_all.deb
 
 ### 2. Trên CentOS / RHEL / Rocky / AlmaLinux (`.rpm`)
 ```bash
+# Cách 1: Tải trực tiếp file .rpm từ GitHub Releases (Khuyên dùng)
+wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.0/zimbra-auto-ssl-1.0.0-1.noarch.rpm
+sudo rpm -Uvh zimbra-auto-ssl-1.0.0-1.noarch.rpm
+
+# Cách 2: Hoặc cài từ Git Clone
 git clone https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email.git
 cd Auto-Renew-SSL-Zimbra-Email
 sudo rpm -Uvh dist/zimbra-auto-ssl-1.0.0-1.noarch.rpm
