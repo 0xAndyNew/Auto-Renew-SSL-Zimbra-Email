@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 Công cụ đóng gói đa nền tảng (Windows / Linux) tạo file cài đặt chuẩn:
-  1. dist/zimbra-auto-ssl_1.0.0_all.deb       (Ubuntu / Debian)
-  2. dist/zimbra-auto-ssl-1.0.0-1.noarch.rpm  (CentOS / RHEL / Rocky / AlmaLinux)
+  1. dist/zimbra-auto-ssl_1.0.1_all.deb       (Ubuntu / Debian)
+  2. dist/zimbra-auto-ssl-1.0.1-1.noarch.rpm  (CentOS 7 / RHEL / Rocky / AlmaLinux 8 & 9)
 
-Đảm bảo 100% các file script trong gói sử dụng chuẩn xuống dòng Unix (LF)
-và phân quyền chuẩn POSIX (0755 cho /usr/sbin/zimbra-auto-ssl, 0644 cho config).
+Đảm bảo:
+  - 100% file script dùng chuẩn xuống dòng Unix (LF) và phân quyền POSIX (0755/0644)
+  - Gói .rpm hỗ trợ đầy đủ SHA-256 (RHEL/Rocky/Alma 8 & 9) kèm SHA-1/MD5 (CentOS 7)
 """
 
 import gzip
@@ -19,7 +20,7 @@ import time
 from pathlib import Path
 
 PKG_NAME = "zimbra-auto-ssl"
-PKG_VERSION = "1.0.0"
+PKG_VERSION = "1.0.1"
 PKG_RELEASE = "1"
 BUILD_TIME = int(time.time())
 
@@ -190,7 +191,7 @@ def build_deb_package() -> Path:
 
 
 # ==============================================================================
-# RPM v3/v4 BINARY BUILDER (Chuẩn CPIO newc + RPM Header Immutable Region)
+# RPM v3/v4 BINARY BUILDER (Chuẩn CPIO newc + SHA-256 cho RHEL 8/9 & CentOS 7)
 # ==============================================================================
 RPM_NULL_TYPE = 0
 RPM_CHAR_TYPE = 1
@@ -201,6 +202,8 @@ RPM_STRING_TYPE = 6
 RPM_BIN_TYPE = 7
 RPM_STRING_ARRAY_TYPE = 8
 RPM_I18NSTRING_TYPE = 9
+
+PGPHASHALGO_SHA256 = 8
 
 
 def build_cpio_newc_entry(name: str, data: bytes, mode: int, ino: int, nlink: int = 1) -> bytes:
@@ -282,15 +285,12 @@ def build_rpm_header_block(entries: list, region_tag: int) -> bytes:
 
         index_list.append((tag, dtype, offset, count))
 
-    # Thêm Region Tag (62 cho Signature Header, 63 cho Metadata Header)
-    # Region tag có 16 bytes đặt ở cuối store, trỏ ngược lại toàn bộ index
     total_tags_with_region = len(index_list) + 1
     region_offset = len(store)
     neg_offset = -(total_tags_with_region * 16)
     region_trailer = struct.pack("!IIiI", region_tag, RPM_BIN_TYPE, neg_offset, 16)
     store.extend(region_trailer)
 
-    # Index của Region Tag luôn đứng ĐẦU TIÊN trong bảng index của Header v4
     all_indexes = [(region_tag, RPM_BIN_TYPE, region_offset, 16)] + index_list
 
     header_magic = b"\x8e\xad\xe8\x01\x00\x00\x00\x00"
@@ -303,7 +303,7 @@ def build_rpm_package() -> Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     rpm_path = DIST_DIR / f"{PKG_NAME}-{PKG_VERSION}-{PKG_RELEASE}.noarch.rpm"
 
-    # 1. Tạo CPIO payload và thu thập metadata của từng file
+    # 1. Tạo CPIO payload và thu thập metadata (dùng SHA-256 cho FILEDIGESTS)
     cpio_buf = bytearray()
     dirnames = []
     dir_to_idx = {}
@@ -313,7 +313,7 @@ def build_rpm_package() -> Path:
     filemodes = []
     filerdevs = []
     filemtimes = []
-    filemd5s = []
+    filedigests = []
     filelinktos = []
     fileflags = []
     fileusernames = []
@@ -325,7 +325,6 @@ def build_rpm_package() -> Path:
     total_size = 0
     ino = 1
 
-    # Kết hợp cả thư mục riêng của gói và danh sách file, sắp xếp theo đường dẫn đích
     rpm_items = [
         {"dest": d["dest"], "mode": d["mode"], "is_dir": True, "is_config": False, "src": None}
         for d in PACKAGE_OWNED_DIRS
@@ -340,16 +339,16 @@ def build_rpm_package() -> Path:
         is_dir = item["is_dir"]
         if is_dir:
             content = b""
-            fsize = 4096
+            fsize = 0
             full_mode = 0o040000 | item["mode"]
-            md5_str = ""
+            digest_str = ""
             nlink = 2
         else:
             content = read_unix_bytes(item["src"])
             fsize = len(content)
             total_size += fsize
             full_mode = 0o100000 | item["mode"]
-            md5_str = hashlib.md5(content).hexdigest()
+            digest_str = hashlib.sha256(content).hexdigest()
             nlink = 1
 
         parent_dir = os.path.dirname(dest)
@@ -367,7 +366,7 @@ def build_rpm_package() -> Path:
         filemodes.append(full_mode)
         filerdevs.append(0)
         filemtimes.append(BUILD_TIME)
-        filemd5s.append(md5_str)
+        filedigests.append(digest_str)
         filelinktos.append("")
         # RPMFILE_CONFIG (1) | RPMFILE_NOREPLACE (16) = 17
         fileflags.append(17 if item["is_config"] else 0)
@@ -381,7 +380,6 @@ def build_rpm_package() -> Path:
         cpio_buf.extend(build_cpio_newc_entry(cpio_rel_name, content, full_mode, ino, nlink=nlink))
         ino += 1
 
-    # Bản ghi kết thúc CPIO TRAILER!!!
     cpio_buf.extend(build_cpio_newc_entry("TRAILER!!!", b"", 0, 0))
     uncompressed_cpio = bytes(cpio_buf)
 
@@ -389,8 +387,9 @@ def build_rpm_package() -> Path:
     with gzip.GzipFile(filename="", mode="wb", fileobj=gz_cpio_buf, compresslevel=9, mtime=BUILD_TIME) as gz:
         gz.write(uncompressed_cpio)
     compressed_cpio = gz_cpio_buf.getvalue()
+    payload_sha256_hex = hashlib.sha256(compressed_cpio).hexdigest()
 
-    # 2. Đọc script %post và %preun
+    # 2. Script %post và %preun
     postin_script = """chmod 755 /usr/sbin/zimbra-auto-ssl
 ln -sf /usr/sbin/zimbra-auto-ssl /usr/bin/zimbra-auto-ssl 2>/dev/null || true
 touch /var/log/zimbra-auto-ssl.log 2>/dev/null || true
@@ -399,11 +398,16 @@ mkdir -p /var/backups/zimbra-auto-ssl 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
+if [ -f /etc/zimbra-auto-ssl/config.conf ]; then
+    if grep -qE '^SELECTED_DOMAINS="[^"]+' /etc/zimbra-auto-ssl/config.conf 2>/dev/null; then
+        /usr/sbin/zimbra-auto-ssl apply-schedule >/dev/null 2>&1 || true
+    fi
+fi
 echo "======================================================================"
-echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.0"
+echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.1"
 echo "----------------------------------------------------------------------"
-echo " • Gõ lệnh:  zimbra-auto-ssl          -> Mở Giao diện Menu đồ họa TUI"
-echo " • Gõ lệnh:  zimbra-auto-ssl status   -> Xem thông tin SSL & Lịch hẹn"
+echo " • Gõ lệnh:  sudo zimbra-auto-ssl          -> Mở Giao diện Menu TUI"
+echo " • Gõ lệnh:  sudo zimbra-auto-ssl status   -> Xem SSL & Ngày hẹn"
 echo "======================================================================"
 """
 
@@ -411,12 +415,14 @@ echo "======================================================================"
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop zimbra-auto-ssl.timer >/dev/null 2>&1 || true
         systemctl disable zimbra-auto-ssl.timer >/dev/null 2>&1 || true
+        rm -rf /etc/systemd/system/zimbra-auto-ssl.timer.d 2>/dev/null || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     rm -f /usr/bin/zimbra-auto-ssl 2>/dev/null || true
 fi
 """
 
-    # 3. Xây dựng RPM Metadata Header
+    # 3. Xây dựng RPM Metadata Header (kèm SHA-256 File/Payload Digests cho RHEL/Rocky/Alma 8 & 9)
     header_entries = [
         (100, RPM_STRING_ARRAY_TYPE, ["C"]),  # HEADERI18NTABLE
         (1000, RPM_STRING_TYPE, PKG_NAME),  # NAME
@@ -427,7 +433,7 @@ fi
             1005,
             RPM_I18NSTRING_TYPE,
             "Goi cai dat, cau hinh va tu dong gia han SSL Let's Encrypt cho moi may chu Zimbra "
-            "kem Giao dien Menu TUI, Bao ve SSL Mua va Dat lich theo Ngay het han chung chi.",
+            "kem Giao dien Menu TUI, Bao ve SSL Mua (Wildcard & SNI) va Dat lich theo Ngay het han chung chi.",
         ),  # DESCRIPTION
         (1006, RPM_INT32_TYPE, BUILD_TIME),  # BUILDTIME
         (1007, RPM_STRING_TYPE, "zimbra-build-host"),  # BUILDHOST
@@ -442,16 +448,16 @@ fi
         (1030, RPM_INT16_TYPE, filemodes),  # FILEMODES
         (1033, RPM_INT16_TYPE, filerdevs),  # FILERDEVS
         (1034, RPM_INT32_TYPE, filemtimes),  # FILEMTIMES
-        (1035, RPM_STRING_ARRAY_TYPE, filemd5s),  # FILEMD5S
+        (1035, RPM_STRING_ARRAY_TYPE, filedigests),  # FILEDIGESTS (SHA-256 via tag 5011=8)
         (1036, RPM_STRING_ARRAY_TYPE, filelinktos),  # FILELINKTOS
         (1037, RPM_INT32_TYPE, fileflags),  # FILEFLAGS
         (1039, RPM_STRING_ARRAY_TYPE, fileusernames),  # FILEUSERNAME
         (1040, RPM_STRING_ARRAY_TYPE, filegroupnames),  # FILEGROUPNAME
         (1044, RPM_STRING_TYPE, f"{PKG_NAME}-{PKG_VERSION}-{PKG_RELEASE}.src.rpm"),  # SOURCERPM
         (1047, RPM_STRING_ARRAY_TYPE, [PKG_NAME]),  # PROVIDENAME
-        (1048, RPM_INT32_TYPE, [0, 0]),  # REQUIREFLAGS
-        (1049, RPM_STRING_ARRAY_TYPE, ["/bin/bash", "/bin/sh"]),  # REQUIRENAME
-        (1050, RPM_STRING_ARRAY_TYPE, ["", ""]),  # REQUIREVERSION
+        (1048, RPM_INT32_TYPE, [0, 0, 0]),  # REQUIREFLAGS
+        (1049, RPM_STRING_ARRAY_TYPE, ["/bin/bash", "/bin/sh", "openssl"]),  # REQUIRENAME
+        (1050, RPM_STRING_ARRAY_TYPE, ["", "", ""]),  # REQUIREVERSION
         (1085, RPM_STRING_TYPE, "/bin/sh"),  # POSTINPROG
         (1087, RPM_STRING_TYPE, "/bin/sh"),  # PREUNPROG
         (1095, RPM_INT32_TYPE, filedevices),  # FILEDEVICES
@@ -465,16 +471,22 @@ fi
         (1124, RPM_STRING_TYPE, "cpio"),  # PAYLOADFORMAT
         (1125, RPM_STRING_TYPE, "gzip"),  # PAYLOADCOMPRESSOR
         (1126, RPM_STRING_TYPE, "9"),  # PAYLOADFLAGS
+        (5011, RPM_INT32_TYPE, PGPHASHALGO_SHA256),  # RPMTAG_FILEDIGESTALGO = SHA-256
+        (5062, RPM_STRING_TYPE, "utf-8"),  # RPMTAG_ENCODING
+        (5092, RPM_STRING_ARRAY_TYPE, [payload_sha256_hex]),  # RPMTAG_PAYLOADDIGEST
+        (5093, RPM_INT32_TYPE, PGPHASHALGO_SHA256),  # RPMTAG_PAYLOADDIGESTALGO = SHA-256
     ]
 
     metadata_header = build_rpm_header_block(header_entries, region_tag=63)
     header_plus_payload = metadata_header + compressed_cpio
 
-    # 4. Xây dựng Signature Header (Tag 62)
+    # 4. Xây dựng Signature Header (Tag 62: gồm cả SHA-256 cho RHEL 9 lẫn SHA-1/MD5 cho CentOS 7)
     sha1_hex = hashlib.sha1(metadata_header).hexdigest()
+    sha256_hex = hashlib.sha256(metadata_header).hexdigest()
     md5_bin = hashlib.md5(header_plus_payload).digest()
     sig_entries = [
         (269, RPM_STRING_TYPE, sha1_hex),  # RPMSIGTAG_SHA1
+        (273, RPM_STRING_TYPE, sha256_hex),  # RPMSIGTAG_SHA256
         (1000, RPM_INT32_TYPE, len(header_plus_payload)),  # RPMSIGTAG_SIZE
         (1004, RPM_BIN_TYPE, md5_bin),  # RPMSIGTAG_MD5
         (1007, RPM_INT32_TYPE, len(uncompressed_cpio)),  # RPMSIGTAG_PAYLOADSIZE
@@ -507,6 +519,11 @@ def main():
     print("==================================================================")
     print(f" ĐANG ĐÓNG GÓI {PKG_NAME} v{PKG_VERSION} (.deb & .rpm)")
     print("==================================================================")
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    for old_pkg in DIST_DIR.glob(f"{PKG_NAME}*"):
+        if old_pkg.suffix in (".deb", ".rpm"):
+            old_pkg.unlink()
+
     deb_file = build_deb_package()
     print(f"[OK] Đã tạo gói Debian/Ubuntu : {deb_file} ({deb_file.stat().st_size:,} bytes)")
 

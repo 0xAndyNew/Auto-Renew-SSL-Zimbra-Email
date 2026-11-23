@@ -16,11 +16,18 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 
+# Bảo toàn lịch tự động khi nâng cấp gói nếu người dùng đã chọn SELECTED_DOMAINS trước đó
+if [ -f /etc/zimbra-auto-ssl/config.conf ]; then
+    if grep -qE '^SELECTED_DOMAINS="[^"]+' /etc/zimbra-auto-ssl/config.conf 2>/dev/null; then
+        /usr/sbin/zimbra-auto-ssl apply-schedule >/dev/null 2>&1 || true
+    fi
+fi
+
 echo "======================================================================"
-echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.0"
+echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.1"
 echo "----------------------------------------------------------------------"
-echo " • Gõ lệnh:  zimbra-auto-ssl          -> Mở Giao diện Menu đồ họa TUI"
-echo " • Gõ lệnh:  zimbra-auto-ssl status   -> Xem thông tin SSL & Lịch hẹn"
+echo " • Gõ lệnh:  sudo zimbra-auto-ssl          -> Mở Giao diện Menu TUI"
+echo " • Gõ lệnh:  sudo zimbra-auto-ssl status   -> Xem SSL & Ngày hẹn"
 echo "======================================================================"
 
 exit 0

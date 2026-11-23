@@ -1,1 +1,3 @@
 /etc/zimbra-auto-ssl/config.conf
+/etc/cron.d/zimbra-auto-ssl
+/etc/logrotate.d/zimbra-auto-ssl

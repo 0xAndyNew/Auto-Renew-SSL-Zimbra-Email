@@ -1,5 +1,5 @@
 Name:           zimbra-auto-ssl
-Version:        1.0.0
+Version:        1.0.1
 Release:        1
 Summary:        Automatic & Interactive Let's Encrypt SSL Manager for Zimbra
 License:        MIT
@@ -10,10 +10,10 @@ Requires:       bash, openssl
 %description
 Goi cai dat, cau hinh va tu dong gia han SSL Let's Encrypt cho moi may chu Zimbra:
 - Giao dien Menu do hoa tuong tac trong SSH Terminal (TUI)
-- Tu dong quet toan bo domain tren Zimbra (zmhostname + zmprov)
+- Tu dong quet toan bo domain tren Zimbra (1 tien trinh zmprov duy nhat)
 - Chon domain gia han ngay hoac them vao lich gia han tu dong
-- Tu dong nhan dien va bao ve domain dang dung SSL Mua tra phi
-- Dat lich dich danh theo ngay het han thuc te cua chung chi (Expiry - N ngay)
+- Tu dong nhan dien va bao ve SSL Mua (ke ca Wildcard & Zimbra SNI)
+- Ep RSA-2048 cho Certbot 2.x/3.x & dat lich theo ngay het han thuc te
 
 %install
 mkdir -p %{buildroot}/usr/sbin
@@ -52,11 +52,16 @@ mkdir -p /var/backups/zimbra-auto-ssl 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
+if [ -f /etc/zimbra-auto-ssl/config.conf ]; then
+    if grep -qE '^SELECTED_DOMAINS="[^"]+' /etc/zimbra-auto-ssl/config.conf 2>/dev/null; then
+        /usr/sbin/zimbra-auto-ssl apply-schedule >/dev/null 2>&1 || true
+    fi
+fi
 echo "======================================================================"
-echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.0"
+echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.1"
 echo "----------------------------------------------------------------------"
-echo " • Gõ lệnh:  zimbra-auto-ssl          -> Mở Giao diện Menu đồ họa TUI"
-echo " • Gõ lệnh:  zimbra-auto-ssl status   -> Xem thông tin SSL & Lịch hẹn"
+echo " • Gõ lệnh:  sudo zimbra-auto-ssl          -> Mở Giao diện Menu TUI"
+echo " • Gõ lệnh:  sudo zimbra-auto-ssl status   -> Xem SSL & Ngày hẹn"
 echo "======================================================================"
 
 %preun
@@ -64,6 +69,8 @@ if [ "$1" = "0" ]; then
     if command -v systemctl >/dev/null 2>&1; then
         systemctl stop zimbra-auto-ssl.timer >/dev/null 2>&1 || true
         systemctl disable zimbra-auto-ssl.timer >/dev/null 2>&1 || true
+        rm -rf /etc/systemd/system/zimbra-auto-ssl.timer.d 2>/dev/null || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     rm -f /usr/bin/zimbra-auto-ssl 2>/dev/null || true
 fi

@@ -1,16 +1,16 @@
 Package: zimbra-auto-ssl
-Version: 1.0.0
+Version: 1.0.1
 Section: admin
 Priority: optional
 Architecture: all
-Depends: bash, openssl, whiptail | dialog
-Recommends: certbot, cron, wget, curl, dnsutils
+Depends: bash, openssl
+Recommends: whiptail | dialog, certbot, cron, wget, curl, dnsutils
 Maintainer: Zimbra Auto-SSL Team <admin@zimbra.local>
 Description: Automatic & Interactive Let's Encrypt SSL Manager for Zimbra
  Package ho tro cai dat, cau hinh va tu dong gia han SSL Let's Encrypt
  cho moi may chu email Zimbra:
   - Giao dien Menu do hoa tuong tac trong SSH Terminal (TUI)
-  - Tu dong quet toan bo domain tren Zimbra (zmhostname + zmprov)
+  - Tu dong quet toan bo domain tren Zimbra (1 tien trinh zmprov duy nhat)
   - Chon domain gia han ngay hoac them vao lich gia han tu dong
-  - Tu dong nhan dien va bao ve domain dang dung SSL Mua tra phi
-  - Dat lich dich danh theo ngay het han thuc te cua chung chi (Expiry - N ngay)
+  - Tu dong nhan dien va bao ve SSL Mua (ke ca Wildcard & Zimbra SNI)
+  - Ep RSA-2048 cho Certbot 2.x/3.x & dat lich theo ngay het han thuc te
