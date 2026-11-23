@@ -1,0 +1,30 @@
+# Changelog
+
+Mọi thay đổi quan trọng của dự án **Zimbra Auto-SSL Manager (`zimbra-auto-ssl`)** đều được ghi nhận tại đây.
+
+---
+
+## [1.0.1] - 2026-11-23
+
+### Khắc phục lỗi & Gia cố an toàn Production
+- **Ép chuẩn khóa RSA-2048 trên Certbot 2.x/3.x**: Tự động phát hiện và truyền cờ `--key-type rsa --rsa-key-size 2048` để đảm bảo `zmcertmgr verifycrt` trên Zimbra 8.7 / 8.8.15 / 9.0 / 10.x không bị lỗi do Certbot 2.x mặc định tạo khóa ECDSA.
+- **Ưu tiên đọc chứng chỉ thực tế đang chạy trên Zimbra**: `find_cert_file_for_domain()` và `run_scheduled_renewal()` ưu tiên kiểm tra `/opt/zimbra/conf/domaincerts/` và `/opt/zimbra/ssl/zimbra/commercial/commercial.crt` trước `/etc/letsencrypt/live/`, tránh bỏ sót gia hạn khi có chứng chỉ chưa deploy hoặc nhầm lẫn khi server chuyển sang dùng SSL Mua.
+- **Nhận diện & bảo vệ Wildcard Paid SSL (`*.domain.com`) và Zimbra SNI (`domaincerts/`)**: Bổ sung so khớp wildcard `*.parent.tld` trong `cert_covers_domain()` và quét thư mục `/opt/zimbra/conf/domaincerts/`.
+- **Tối ưu hiệu năng quét Domain Zimbra (1 tiến trình JVM duy nhất)**: Chuyển sang 1 lệnh `zmprov -l getAllDomains -v` duy nhất thay vì vòng lặp gọi `zmprov` theo từng domain, tránh tăng tải RAM/CPU trên server nhiều domain.
+- **Tự động co giãn kích thước cửa sổ TUI**: Tính toán chiều rộng/cao theo `tput cols` / `tput lines`, tránh crash `dialog` trên cửa sổ PuTTY 80x24 mặc định.
+- **Tương thích Systemd 219 (CentOS 7) & Systemd 237 (Ubuntu 18.04) + Chống ghi đúp Log**: Bỏ `StandardOutput=append:` trong `zimbra-auto-ssl.service`, chuyển cấu hình lịch timer sang Systemd Drop-in (`/etc/systemd/system/zimbra-auto-ssl.timer.d/schedule.conf`), và kiểm tra inode fd 1 trong `log_msg()` để chống ghi đúp log khi chạy qua Cron.
+- **Chống dính Rate Limit Let's Encrypt**: Tự động tái sử dụng chứng chỉ RSA vừa cấp `< 24h` nếu đã đủ domain yêu cầu (0s dừng Proxy), bổ sung tùy chọn `--force-reissue` khi cần ép cấp mới.
+- **Nâng cấp đóng gói `.deb` & `.rpm`**:
+  - Gói `.deb`: Sửa `prerm` chỉ dừng/tắt timer khi `remove`/`purge` (không tắt khi `upgrade`), đưa `/etc/cron.d/zimbra-auto-ssl` & `/etc/logrotate.d/zimbra-auto-ssl` vào `conffiles`, chuyển `whiptail | dialog` sang `Recommends`, và tự khôi phục lịch trong `postinst` khi nâng cấp.
+  - Gói `.rpm`: Nâng cấp đầy đủ chuẩn **SHA-256** (`RPMSIGTAG_SHA256`, `FILEDIGESTALGO=8`, `PAYLOADDIGEST` SHA-256) kèm `SHA-1`/`MD5` để cài đặt chuẩn trên cả CentOS 7 lẫn RHEL / Rocky / AlmaLinux 8 & 9.
+- **Gia cố vận hành & CLI**: Thêm kiểm tra quyền `root`, kiểm tra `zmproxyctl status` & chờ nhả port 80 trước khi xét dừng `zmmailboxdctl`, tách độc lập các lệnh restart trong `RESTART_MODE="services"`, lọc ký tự shell nguy hiểm trong `save_config_value()`, sửa `auto-add` cộng dồn (dedup) và thêm lệnh `auto-remove`.
+
+---
+
+## [1.0.0] - 2026-11-22
+
+### Phát hành đầu tiên
+- Đóng gói hoàn chỉnh `.deb` (Ubuntu/Debian) và `.rpm` (CentOS/RHEL/Rocky/AlmaLinux) cho công cụ `zimbra-auto-ssl`.
+- Tích hợp Giao diện Menu đồ họa tương tác trong SSH Terminal (TUI 5 mục: Xem thông tin SSL, Chọn Domain `[X]` Gia hạn ngay / Thêm tự động, Cài đặt lịch, Cấu hình nâng cao, Xem Log).
+- Cơ chế Đặt lịch Đích danh theo Ngày hết hạn thực tế của chứng chỉ (`Expiry Date - RENEW_BEFORE_DAYS`), không quét liên tục hàng ngày.
+- Cơ chế bảo vệ SSL Mua trả phí (`PROTECT_COMMERCIAL_SSL`), tích hợp sẵn chứng chỉ gốc `ISRG Root X1`, kiểm tra `zmcertmgr verifycrt`, bảo toàn `zmhostname`, giới hạn `timeout 180s`, `trap` tự bật lại `zmproxyctl` khi lỗi, và cô lập thư mục backup tại `/var/backups/zimbra-auto-ssl/`.
