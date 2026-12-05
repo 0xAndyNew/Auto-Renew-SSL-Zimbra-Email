@@ -1,6 +1,6 @@
 # Auto-Renew-SSL-Zimbra-Email (`zimbra-auto-ssl`)
 
-![Release](https://img.shields.io/badge/release-v1.0.1-blue?style=flat-square)
+![Release](https://img.shields.io/badge/release-v1.0.2-blue?style=flat-square)
 ![Zimbra](https://img.shields.io/badge/Zimbra-8.7%20%7C%208.8.15%20%7C%209.0%20%7C%2010.x-green?style=flat-square)
 ![Linux](https://img.shields.io/badge/OS-Ubuntu%20%7C%20Debian%20%7C%20CentOS%207%20%7C%20RHEL%20%7C%20Rocky%20%7C%20Alma%208--9-orange?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square)
@@ -37,19 +37,19 @@
 
 ## 2. Tải & Cài đặt nhanh (`.deb` / `.rpm`)
 
-Tải trực tiếp gói mới nhất tại mục **[GitHub Releases (`v1.0.1`)](https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/tag/v1.0.1)**:
+Tải trực tiếp gói mới nhất tại mục **[GitHub Releases (`v1.0.2`)](https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/tag/v1.0.2)**:
 
 ### Trên Ubuntu / Debian (`.deb`)
 ```bash
-wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.1/zimbra-auto-ssl_1.0.1_all.deb
-sudo dpkg -i zimbra-auto-ssl_1.0.1_all.deb
+wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.2/zimbra-auto-ssl_1.0.2_all.deb
+sudo dpkg -i zimbra-auto-ssl_1.0.2_all.deb
 sudo zimbra-auto-ssl
 ```
 
 ### Trên CentOS 7 / RHEL / Rocky / AlmaLinux 8 & 9 (`.rpm`)
 ```bash
-wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.1/zimbra-auto-ssl-1.0.1-1.noarch.rpm
-sudo rpm -Uvh zimbra-auto-ssl-1.0.1-1.noarch.rpm
+wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.2/zimbra-auto-ssl-1.0.2-1.noarch.rpm
+sudo rpm -Uvh zimbra-auto-ssl-1.0.2-1.noarch.rpm
 sudo zimbra-auto-ssl
 ```
 
@@ -62,7 +62,7 @@ sudo zimbra-auto-ssl
 Chạy lệnh `sudo zimbra-auto-ssl` trong cửa sổ SSH:
 
 ```text
-+----------------------- ZIMBRA AUTO-SSL MANAGER v1.0.1 -----------------------+
++----------------------- ZIMBRA AUTO-SSL MANAGER v1.0.2 -----------------------+
 | Máy chủ Zimbra   : mail.vietnam24h.pro                                       |
 | Chứng chỉ SSL    : Let's Encrypt (Hết hạn: 21/01/2027 02:30 | Còn: 60 ngày)  |
 | Domain Tự động   : mail.vietnam24h.pro mail.congtya.vn                       |
@@ -172,8 +172,8 @@ sudo zimbra-auto-ssl install-deps
 ```text
 Auto-Renew-SSL-Zimbra-Email/
 ├── dist/
-│   ├── zimbra-auto-ssl_1.0.1_all.deb            # Gói cài đặt cho Ubuntu / Debian
-│   └── zimbra-auto-ssl-1.0.1-1.noarch.rpm       # Gói cài đặt cho CentOS 7 / RHEL / Rocky / Alma 8-9
+│   ├── zimbra-auto-ssl_1.0.2_all.deb            # Gói cài đặt cho Ubuntu / Debian
+│   └── zimbra-auto-ssl-1.0.2-1.noarch.rpm       # Gói cài đặt cho CentOS 7 / RHEL / Rocky / Alma 8-9
 ├── src/
 │   ├── usr/sbin/zimbra-auto-ssl                 # Chương trình chính & Giao diện Menu TUI
 │   ├── etc/zimbra-auto-ssl/config.conf          # File cấu hình mặc định
@@ -199,16 +199,16 @@ python build_packages.py
 
 ## 8. Nâng cấp, Gỡ cài đặt & Xử lý sự cố (FAQ)
 
-### Nâng cấp từ `v1.0.0` lên `v1.0.1` (Giữ nguyên toàn bộ cấu hình & lịch hẹn)
+### Nâng cấp từ phiên bản cũ lên `v1.0.2` (Giữ nguyên toàn bộ cấu hình & lịch hẹn)
 - **Ubuntu / Debian**:
   ```bash
-  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.1/zimbra-auto-ssl_1.0.1_all.deb
-  sudo dpkg -i zimbra-auto-ssl_1.0.1_all.deb
+  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.2/zimbra-auto-ssl_1.0.2_all.deb
+  sudo dpkg -i zimbra-auto-ssl_1.0.2_all.deb
   ```
 - **CentOS / RHEL / Rocky / AlmaLinux**:
   ```bash
-  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.1/zimbra-auto-ssl-1.0.1-1.noarch.rpm
-  sudo rpm -Uvh zimbra-auto-ssl-1.0.1-1.noarch.rpm
+  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.2/zimbra-auto-ssl-1.0.2-1.noarch.rpm
+  sudo rpm -Uvh zimbra-auto-ssl-1.0.2-1.noarch.rpm
   ```
 
 ### Gỡ cài đặt gói

@@ -4,6 +4,17 @@ Mọi thay đổi quan trọng của dự án **Zimbra Auto-SSL Manager (`zimbra
 
 ---
 
+## [1.0.2] - 2026-12-05
+
+### Sửa lỗi từ kiểm thử thực tế trên Zimbra 10.1.20 (Ubuntu 22.04)
+- **Sửa phát hiện cờ `--key-type rsa` trên Certbot (`certbot --help all`)**: Sửa điều kiện kiểm tra từ `certbot certonly --help` (vốn ẩn `--key-type` trên Certbot 1.10+/2.x/3.x) sang `certbot --help all`, đảm bảo luôn ép khóa **RSA-2048** chính xác trên Certbot 2.x/3.x.
+- **Tránh sinh tên miền ảo `mail.mail.<domain>` khi quét Zimbra**: Trong `discover_zimbra_domains()`, không ghép thêm tiền tố `mail.` cho các `zimbraDomainName` đã bắt đầu bằng `mail.` hoặc trùng `zmhostname`.
+- **Chống treo khi chạy `status` / `list-domains` không dùng `sudo`**: Bổ sung `require_root` cho 2 lệnh này và chỉ gọi `su - zimbra` khi đang ở quyền `root` (`id -u == 0`), tránh hiện tượng `su` đứng chờ nhập mật khẩu user `zimbra` vô thời hạn.
+- **Nhận diện chứng chỉ tự ký mặc định của Zimbra mới cài (`server.crt`)**: Fallback đọc `/opt/zimbra/ssl/zimbra/server/server.crt` để hiển thị rõ `Zimbra Self-Signed` thay vì `Chưa có SSL`, đồng thời vẫn coi chứng chỉ tự ký là cần cấp Let's Encrypt ngay trong logic tính lịch tự động.
+- **Validate chặt tham số CLI `set-schedule` & tối ưu `list-domains`**: Kiểm tra chặt định dạng 24h `HH:MM` và số ngày `1–85` trên `set-schedule` (chuẩn hóa 2 chữ số `HH:MM`), và bỏ lời gọi thừa `get_server_ips()` trong `list-domains`.
+
+---
+
 ## [1.0.1] - 2026-11-23
 
 ### Khắc phục lỗi & Gia cố an toàn Production
