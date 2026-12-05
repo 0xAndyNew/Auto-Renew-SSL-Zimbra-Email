@@ -1,5 +1,5 @@
 Name:           zimbra-auto-ssl
-Version:        1.0.3
+Version:        1.1.0
 Release:        1
 Summary:        Automatic & Interactive Let's Encrypt SSL Manager for Zimbra
 License:        MIT
@@ -58,7 +58,7 @@ if [ -f /etc/zimbra-auto-ssl/config.conf ]; then
     fi
 fi
 echo "======================================================================"
-echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.3"
+echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.1.0"
 echo "----------------------------------------------------------------------"
 echo " • Gõ lệnh:  sudo zimbra-auto-ssl          -> Mở Giao diện Menu TUI"
 echo " • Gõ lệnh:  sudo zimbra-auto-ssl status   -> Xem SSL & Ngày hẹn"

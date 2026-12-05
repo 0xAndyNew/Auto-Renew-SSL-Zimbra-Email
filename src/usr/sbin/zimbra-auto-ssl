@@ -1,8 +1,10 @@
 #!/bin/bash
 # ==============================================================================
-# ZIMBRA AUTO-SSL MANAGER v1.0.3
+# ZIMBRA AUTO-SSL MANAGER v1.1.0
 # Công cụ tự động cấp & gia hạn SSL Let's Encrypt cho mọi máy chủ Zimbra
 # Hỗ trợ:
+# - Tách riêng từng chứng chỉ độc lập cho từng domain (Per-Domain SNI qua
+#   zmdomaincertmgr cho domain phụ, commercial.crt cho zmhostname chính)
 # - Giao diện Menu đồ họa trong SSH Terminal (TUI: whiptail / dialog / ANSI)
 #   tự động co giãn kích thước theo cửa sổ SSH (tương thích cả PuTTY 80x24)
 # - Quét toàn bộ domain trên Zimbra chỉ trong 1 tiến trình zmprov duy nhất
@@ -19,7 +21,7 @@
 
 set -o pipefail
 
-VERSION="1.0.3"
+VERSION="1.1.0"
 CONFIG_DIR="/etc/zimbra-auto-ssl"
 CONFIG_FILE="${CONFIG_DIR}/config.conf"
 SHARE_DIR="/usr/share/zimbra-auto-ssl"
@@ -71,6 +73,7 @@ load_config() {
     DISCOVER_ROOT_DOMAIN="false"
     VERIFY_DNS_BEFORE_CERTBOT="true"
     ADMIN_EMAIL=""
+    CERT_MODE="sni"
     RESTART_MODE="full"
     LOG_FILE="/var/log/zimbra-auto-ssl.log"
 
@@ -93,6 +96,7 @@ DISCOVER_MAIL_PREFIX="${DISCOVER_MAIL_PREFIX}"
 DISCOVER_ROOT_DOMAIN="${DISCOVER_ROOT_DOMAIN}"
 VERIFY_DNS_BEFORE_CERTBOT="${VERIFY_DNS_BEFORE_CERTBOT}"
 ADMIN_EMAIL="${ADMIN_EMAIL}"
+CERT_MODE="${CERT_MODE}"
 RESTART_MODE="${RESTART_MODE}"
 LOG_FILE="${LOG_FILE}"
 EOF
@@ -762,10 +766,16 @@ EOF
 
 # ------------------------------------------------------------------------------
 # 7. QUY TRÌNH CẤP / GIA HẠN & DEPLOY SSL VÀO ZIMBRA (CORE ENGINE)
+#    Hỗ trợ 2 chế độ:
+#    - CERT_MODE="sni" (Mặc định): Tách riêng 1 chứng chỉ độc lập cho từng domain!
+#        + zmhostname chính -> commercial.crt (zmcertmgr deploycrt comm)
+#        + Các domain khác  -> SNI riêng (/opt/zimbra/conf/domaincerts/ qua zmdomaincertmgr)
+#    - CERT_MODE="san": Gộp chung tất cả domain vào 1 chứng chỉ SAN (commercial.crt)
 # ------------------------------------------------------------------------------
 can_reuse_fresh_le_cert() {
     local le_dir="$1"
-    shift
+    local strict_single="$2"
+    shift 2
     local req_domains=("$@")
     local cert_f="${le_dir}/cert.pem"
     local key_f="${le_dir}/privkey.pem"
@@ -783,6 +793,14 @@ can_reuse_fresh_le_cert() {
     # Đảm bảo private key là RSA (tương thích Zimbra 8.7/8.8.15/9/10)
     openssl rsa -in "$key_f" -check -noout >/dev/null 2>&1 || return 1
 
+    # Trong chế độ tách riêng (SNI), không tái sử dụng cert SAN cũ chứa nhiều domain gộp chung
+    if [ "$strict_single" = "true" ]; then
+        local sans_list san_cnt
+        sans_list="$(get_cert_sans "$cert_f" || true)"
+        san_cnt="$(echo "$sans_list" | wc -w)"
+        [ "$san_cnt" -le 1 ] || return 1
+    fi
+
     # Đảm bảo cert này đã bao phủ ĐẦY ĐỦ tất cả domain yêu cầu
     local d
     for d in "${req_domains[@]}"; do
@@ -791,14 +809,210 @@ can_reuse_fresh_le_cert() {
     return 0
 }
 
+stop_zimbra_port80_once() {
+    # Dừng tạm thời Zimbra Proxy đúng 1 lần cho cả đợt cấp Certbot (chỉ dừng nếu đang chạy)
+    if [ "$PROXY_STOPPED_BY_SCRIPT" -eq 0 ] && [ -x /opt/zimbra/bin/zmproxyctl ]; then
+        if su - zimbra -c "/opt/zimbra/bin/zmproxyctl status" >/dev/null 2>&1; then
+            log_msg "INFO" "Đang dừng tạm thời Zimbra Proxy (zmproxyctl stop) để nhả cổng 80 cho Certbot..."
+            PROXY_STOPPED_BY_SCRIPT=1
+            su - zimbra -c "/opt/zimbra/bin/zmproxyctl stop" >> "${LOG_FILE}" 2>&1 || true
+            local w
+            for w in 1 2 3 4 5; do
+                is_port_80_busy || break
+                sleep 1
+            done
+        fi
+    fi
+
+    # Nếu cổng 80 vẫn bị chiếm bởi zmmailboxdctl (trường hợp Zimbra không bật proxy)
+    if [ "$MAILBOXD_STOPPED_BY_SCRIPT" -eq 0 ] && is_port_80_busy; then
+        if [ -x /opt/zimbra/bin/zmmailboxdctl ] && su - zimbra -c "/opt/zimbra/bin/zmmailboxdctl status" >/dev/null 2>&1; then
+            log_msg "INFO" "Port 80 vẫn đang bận, tạm dừng thêm zmmailboxdctl..."
+            MAILBOXD_STOPPED_BY_SCRIPT=1
+            su - zimbra -c "/opt/zimbra/bin/zmmailboxdctl stop" >> "${LOG_FILE}" 2>&1 || true
+            sleep 2
+        fi
+    fi
+}
+
+prepare_and_verify_zimbra_bundle() {
+    local le_live_dir="$1"
+    local zimbra_le_dir="$2"
+
+    mkdir -p "$zimbra_le_dir"
+    rm -rf "${zimbra_le_dir:?}"/*
+    cp -fL "${le_live_dir}"/*.pem "${zimbra_le_dir}/"
+
+    # Sử dụng ISRG Root X1 chuẩn đi kèm trong gói (hoặc tải mới nếu không có)
+    local root_ca_file="${zimbra_le_dir}/isrgrootx1.pem.txt"
+    if [ -f "$BUILTIN_ISRG_ROOT" ]; then
+        cp -f "$BUILTIN_ISRG_ROOT" "$root_ca_file"
+    else
+        wget -q -T 10 https://letsencrypt.org/certs/isrgrootx1.pem.txt --no-check-certificate -O "$root_ca_file" 2>/dev/null || true
+    fi
+
+    {
+        cat "$root_ca_file"
+        echo ""
+        cat "${zimbra_le_dir}/chain.pem"
+    } > "${zimbra_le_dir}/ca.pem"
+
+    # Chuẩn bị file fullchain chuẩn cho Zimbra SNI / Nginx (Leaf cert trước, Intermediate chain sau)
+    {
+        cat "${zimbra_le_dir}/cert.pem"
+        echo ""
+        cat "${zimbra_le_dir}/chain.pem"
+    } > "${zimbra_le_dir}/fullchain_sni.pem"
+
+    chown -R zimbra:zimbra "$zimbra_le_dir" 2>/dev/null || true
+
+    if [ -x /opt/zimbra/bin/zmcertmgr ]; then
+        if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr verifycrt comm privkey.pem cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
+            log_msg "WARN" "Thử trích xuất riêng Intermediate CA từ chain.pem + ISRG Root X1 để tránh xung đột cross-root cũ..."
+            {
+                openssl x509 -in "${zimbra_le_dir}/chain.pem" 2>/dev/null
+                echo ""
+                cat "$root_ca_file"
+            } > "${zimbra_le_dir}/ca.pem"
+            {
+                cat "${zimbra_le_dir}/cert.pem"
+                echo ""
+                openssl x509 -in "${zimbra_le_dir}/chain.pem" 2>/dev/null
+            } > "${zimbra_le_dir}/fullchain_sni.pem"
+            chown zimbra:zimbra "${zimbra_le_dir}/ca.pem" "${zimbra_le_dir}/fullchain_sni.pem" 2>/dev/null || true
+
+            if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr verifycrt comm privkey.pem cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
+resolve_zimbra_ldap_domain_from_dump() {
+    local target_host
+    target_host="$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
+    local dump_file="$2"
+    [ -f "$dump_file" ] && [ -n "$target_host" ] || return 1
+
+    local stripped="${target_host#mail.}"
+    awk -v tgt="$target_host" -v strip="$stripped" '
+        /^# name / {
+            cur = tolower($3)
+            gsub(/\r/, "", cur)
+            next
+        }
+        /^zimbraDomainName:/ {
+            val = tolower($2)
+            gsub(/\r/, "", val)
+            cur = val
+            if (val == tgt && exact_dom == "") exact_dom = cur
+            if (val == strip && strip_dom == "") strip_dom = cur
+            next
+        }
+        /^zimbraVirtualHostname:/ {
+            val = tolower($2)
+            gsub(/\r/, "", val)
+            if (val == tgt && vhost_dom == "") vhost_dom = cur
+            next
+        }
+        END {
+            if (vhost_dom != "") print vhost_dom
+            else if (exact_dom != "") print exact_dom
+            else if (strip_dom != "") print strip_dom
+        }
+    ' "$dump_file"
+}
+
+zimbra_domain_has_vhost_in_dump() {
+    local zdom
+    zdom="$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
+    local vhost
+    vhost="$(echo "$2" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
+    local dump_file="$3"
+    [ -f "$dump_file" ] && [ -n "$zdom" ] && [ -n "$vhost" ] || return 1
+
+    awk -v zd="$zdom" -v vh="$vhost" '
+        /^# name / { cur = tolower($3); gsub(/\r/, "", cur); next }
+        /^zimbraDomainName:/ { cur = tolower($2); gsub(/\r/, "", cur); next }
+        /^zimbraVirtualHostname:/ {
+            val = tolower($2); gsub(/\r/, "", val)
+            if (cur == zd && val == vh) { found = 1; exit }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$dump_file"
+}
+
+deploy_primary_commercial_cert() {
+    local zimbra_le_dir="$1"
+    mkdir -p "$BACKUP_BASE_DIR" 2>/dev/null || true
+    local backup_dir="${BACKUP_BASE_DIR}/commercial.bak.$(date '+%Y%m%d_%H%M%S')"
+    if [ -d "$ZIMBRA_CERT_DIR" ]; then
+        cp -a "$ZIMBRA_CERT_DIR" "$backup_dir" 2>/dev/null || true
+        ls -dt "${BACKUP_BASE_DIR}"/commercial.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -rf 2>/dev/null || true
+    fi
+    mkdir -p "$ZIMBRA_CERT_DIR"
+    cp -rf "${zimbra_le_dir}/privkey.pem" "$ZIMBRA_MAIN_KEY"
+    chown zimbra:zimbra "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
+    chmod 640 "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
+
+    if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr deploycrt comm cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
+        log_msg "ERROR" "zmcertmgr deploycrt comm thất bại! Đang khôi phục commercial.key cũ..."
+        if [ -f "${backup_dir}/commercial.key" ]; then
+            cp -af "${backup_dir}/commercial.key" "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
+        fi
+        return 1
+    fi
+    return 0
+}
+
+save_sni_domain_cert() {
+    local zdom="$1"
+    local vhost="$2"
+    local zimbra_le_dir="$3"
+    local dump_file="$4"
+
+    if [ ! -x /opt/zimbra/libexec/zmdomaincertmgr ]; then
+        log_msg "ERROR" "Không tìm thấy /opt/zimbra/libexec/zmdomaincertmgr trên hệ thống!"
+        return 1
+    fi
+
+    # Đảm bảo domain trên Zimbra đã gắn zimbraVirtualHostname tương ứng để zmdomaincertmgr deploycrts nhận diện
+    if ! zimbra_domain_has_vhost_in_dump "$zdom" "$vhost" "$dump_file"; then
+        log_msg "INFO" "Đang cấu hình zimbraVirtualHostname '${vhost}' cho domain Zimbra '${zdom}'..."
+        su - zimbra -c "/opt/zimbra/bin/zmprov md '${zdom}' +zimbraVirtualHostname '${vhost}'" >> "${LOG_FILE}" 2>&1 || true
+    fi
+
+    # Sao lưu cert SNI cũ (nếu có) vào /var/backups/zimbra-auto-ssl
+    if [ -f "${ZIMBRA_DOMAINCERTS_DIR}/${zdom}.crt" ] || [ -f "${ZIMBRA_DOMAINCERTS_DIR}/${zdom}.key" ]; then
+        mkdir -p "$BACKUP_BASE_DIR" 2>/dev/null || true
+        local sni_bak="${BACKUP_BASE_DIR}/sni.${zdom}.bak.$(date '+%Y%m%d_%H%M%S')"
+        mkdir -p "$sni_bak" 2>/dev/null || true
+        cp -af "${ZIMBRA_DOMAINCERTS_DIR}/${zdom}."* "$sni_bak/" 2>/dev/null || true
+        ls -dt "${BACKUP_BASE_DIR}/sni.${zdom}.bak."* 2>/dev/null | tail -n +6 | xargs -r rm -rf 2>/dev/null || true
+    fi
+
+    log_msg "INFO" "Đang lưu chứng chỉ SNI riêng cho domain Zimbra '${zdom}' (${vhost}) vào LDAP..."
+    if ! su - zimbra -c "/opt/zimbra/libexec/zmdomaincertmgr savecrt '${zdom}' '${zimbra_le_dir}/fullchain_sni.pem' '${zimbra_le_dir}/privkey.pem'" >> "${LOG_FILE}" 2>&1; then
+        log_msg "ERROR" "zmdomaincertmgr savecrt thất bại cho domain '${zdom}' (${vhost})!"
+        return 1
+    fi
+    return 0
+}
+
 renew_and_deploy_domains() {
     local raw_domains="$1"
     local override_commercial="${2:-false}"
     local force_reissue="${3:-false}"
+    local mode_override="${4:-}"
     load_config
 
-    # Kiểm tra bảo vệ nếu chứng chỉ chính của Zimbra đang là SSL Mua trả phí còn hạn
-    if [ "${PROTECT_COMMERCIAL_SSL}" = "true" ] && [ "$override_commercial" != "true" ]; then
+    local eff_mode="${mode_override:-${CERT_MODE:-sni}}"
+    [ "$eff_mode" = "san" ] || eff_mode="sni"
+
+    # Ở chế độ gộp SAN (commercial.crt), chặn ngay nếu commercial.crt đang là SSL Mua còn hạn.
+    # Ở chế độ tách riêng SNI, kiểm tra bảo vệ SSL Mua ĐỘC LẬP trên từng domain bên dưới để không chặn các domain phụ khác!
+    if [ "$eff_mode" = "san" ] && [ "${PROTECT_COMMERCIAL_SSL}" = "true" ] && [ "$override_commercial" != "true" ]; then
         if [ -f "$ZIMBRA_MAIN_CRT" ] && is_commercial_paid_cert "$ZIMBRA_MAIN_CRT"; then
             local main_paid_issuer
             main_paid_issuer="$(get_cert_issuer_short "$ZIMBRA_MAIN_CRT")"
@@ -808,6 +1022,7 @@ renew_and_deploy_domains() {
     fi
 
     local domains_to_process=()
+    local seen_proc=" "
     local server_ips
     server_ips="$(get_server_ips)"
 
@@ -815,6 +1030,7 @@ renew_and_deploy_domains() {
     for d in ${raw_domains//,/ }; do
         d="$(echo "$d" | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
         [ -n "$d" ] || continue
+        [[ "$seen_proc" == *" ${d} "* ]] && continue
 
         # Kiểm tra danh sách loại trừ EXCLUDE_DOMAINS
         if [[ " ${EXCLUDE_DOMAINS//,/ } " == *" ${d} "* ]]; then
@@ -844,6 +1060,7 @@ renew_and_deploy_domains() {
             fi
         fi
 
+        seen_proc="${seen_proc}${d} "
         domains_to_process+=("$d")
     done
 
@@ -852,11 +1069,221 @@ renew_and_deploy_domains() {
         return 1
     fi
 
+    local zh_main=""
+    zh_main="$(get_zimbra_hostname | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
+
+    # Chống chạy trùng tiến trình (Trả về mã 2 nếu đang có tiến trình khác chạy)
+    if [ -f "$LOCK_FILE" ]; then
+        local old_pid
+        old_pid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+            log_msg "INFO" "Một tiến trình zimbra-auto-ssl khác (PID ${old_pid}) đang thực thi. Bỏ qua lần gọi trùng này."
+            return 2
+        fi
+    fi
+    echo $$ > "$LOCK_FILE"
+    trap cleanup_on_exit EXIT
+
+    ensure_dependencies
+
+    # Chuẩn bị cờ ép khóa RSA 2048 trên Certbot 1.10+ / 2.x / 3.x (tương thích Zimbra 8.7–10.x)
+    local key_type_args=()
+    if certbot --help all 2>&1 | grep -q -- "--key-type" || certbot certonly --help 2>&1 | grep -q -- "--key-type"; then
+        key_type_args=("--key-type" "rsa" "--rsa-key-size" "2048")
+    fi
+
+    local timeout_cmd=()
+    if command -v timeout >/dev/null 2>&1; then
+        timeout_cmd=("timeout" "180")
+    fi
+
+    # ==========================================================================
+    # CHẾ ĐỘ 1 (MẶC ĐỊNH): TÁCH RIÊNG TỪNG DOMAIN (PER-DOMAIN SNI — KHÔNG GỘP SAN)
+    # ==========================================================================
+    if [ "$eff_mode" = "sni" ]; then
+        log_msg "INFO" "=================================================================="
+        log_msg "INFO" "Chế độ: TÁCH RIÊNG TỪNG DOMAIN (Per-Domain SNI — Không gộp chung)"
+        log_msg "INFO" "Danh sách xử lý (${#domains_to_process[@]} domain): ${domains_to_process[*]}"
+        log_msg "INFO" "=================================================================="
+
+        # Đọc toàn bộ metadata domain Zimbra 1 lần duy nhất (1 JVM) để ánh xạ SNI nhanh
+        local domains_dump_file=""
+        if [ -x /opt/zimbra/bin/zmprov ]; then
+            domains_dump_file="$(mktemp /tmp/zimbra-domains.XXXXXX 2>/dev/null || echo "/tmp/zimbra-domains.$$")"
+            su - zimbra -c "/opt/zimbra/bin/zmprov -l getAllDomains -v" > "$domains_dump_file" 2>/dev/null || true
+        fi
+
+        local primary_deployed=0
+        local sni_deployed=0
+        local sni_enabled_checked=0
+        local ok_domains=()
+        local fail_domains=()
+
+        local idx=0
+        local total=${#domains_to_process[@]}
+        for d in "${domains_to_process[@]}"; do
+            idx=$((idx + 1))
+            log_msg "INFO" "------------------------------------------------------------------"
+            log_msg "INFO" "[${idx}/${total}] Xử lý chứng chỉ độc lập cho domain: ${d}"
+
+            local le_live_dir="/etc/letsencrypt/live/${d}"
+            local reuse_existing=0
+            if [ "$force_reissue" != "true" ] && can_reuse_fresh_le_cert "$le_live_dir" "true" "$d"; then
+                reuse_existing=1
+                log_msg "INFO" "  [1-2/5] Tái sử dụng chứng chỉ RSA riêng vừa cấp < 24h tại ${le_live_dir} (0s dừng Proxy)."
+            fi
+
+            if [ "$reuse_existing" -eq 0 ]; then
+                local email_arg=("--register-unsafely-without-email")
+                local eff_email="${ADMIN_EMAIL}"
+                if [ -z "$eff_email" ]; then
+                    eff_email="admin@${d#mail.}"
+                fi
+                if [[ "$eff_email" =~ ^[^@]+@[^@]+\.[^@]+$ ]]; then
+                    email_arg=("--email" "$eff_email")
+                fi
+
+                stop_zimbra_port80_once
+                log_msg "INFO" "  [1-2/5] Đang xin chứng chỉ Let's Encrypt RSA-2048 riêng cho '${d}' (Timeout 180s)..."
+                if ! "${timeout_cmd[@]}" certbot certonly --standalone \
+                    --non-interactive \
+                    --agree-tos \
+                    --force-renewal \
+                    --cert-name "${d}" \
+                    "${key_type_args[@]}" \
+                    "${email_arg[@]}" \
+                    -d "${d}" >> "${LOG_FILE}" 2>&1; then
+                    log_msg "ERROR" "  Certbot cấp chứng chỉ thất bại cho '${d}'!"
+                    fail_domains+=("$d")
+                    continue
+                fi
+            fi
+
+            if [ ! -f "${le_live_dir}/cert.pem" ] || [ ! -f "${le_live_dir}/privkey.pem" ]; then
+                log_msg "ERROR" "  Không tìm thấy file chứng chỉ tại ${le_live_dir}!"
+                fail_domains+=("$d")
+                continue
+            fi
+
+            local zimbra_le_dir="${ZIMBRA_LE_BASE}/${d}"
+            log_msg "INFO" "  [3-4/5] Chuẩn bị bộ chứng chỉ tại ${zimbra_le_dir} & kiểm tra zmcertmgr verifycrt..."
+            if ! prepare_and_verify_zimbra_bundle "$le_live_dir" "$zimbra_le_dir"; then
+                log_msg "ERROR" "  zmcertmgr verifycrt comm thất bại cho '${d}'! Bỏ qua deploy domain này."
+                fail_domains+=("$d")
+                continue
+            fi
+
+            if [ -x /opt/zimbra/bin/zmcertmgr ]; then
+                if [ "$d" = "$zh_main" ]; then
+                    log_msg "INFO" "  [5/5] '${d}' là hostname chính (zmhostname) -> Cài vào commercial.crt (zmcertmgr deploycrt comm)..."
+                    if deploy_primary_commercial_cert "$zimbra_le_dir"; then
+                        primary_deployed=1
+                        # Nếu hostname chính cũng từng có SNI cert cũ trong domaincerts/, đồng bộ cập nhật luôn tránh lệch
+                        if [ -n "$domains_dump_file" ]; then
+                            local main_zdom
+                            main_zdom="$(resolve_zimbra_ldap_domain_from_dump "$d" "$domains_dump_file" || true)"
+                            if [ -n "$main_zdom" ] && [ -f "${ZIMBRA_DOMAINCERTS_DIR}/${main_zdom}.crt" ]; then
+                                save_sni_domain_cert "$main_zdom" "$d" "$zimbra_le_dir" "$domains_dump_file" && sni_deployed=1 || true
+                            fi
+                        fi
+                        ok_domains+=("$d")
+                    else
+                        fail_domains+=("$d")
+                    fi
+                else
+                    local target_zdom=""
+                    if [ -n "$domains_dump_file" ]; then
+                        target_zdom="$(resolve_zimbra_ldap_domain_from_dump "$d" "$domains_dump_file" || true)"
+                    fi
+                    if [ -z "$target_zdom" ]; then
+                        log_msg "ERROR" "  Không tìm thấy domain Zimbra LDAP tương ứng cho '${d}'. Vui lòng tạo domain hoặc gắn zimbraVirtualHostname trên Zimbra trước khi cài SNI!"
+                        fail_domains+=("$d")
+                        continue
+                    fi
+
+                    if [ "$sni_enabled_checked" -eq 0 ] && [ -x /opt/zimbra/bin/zmprov ]; then
+                        local sni_flag
+                        sni_flag="$(su - zimbra -c "/opt/zimbra/bin/zmprov gcf zimbraReverseProxySNIEnabled" 2>/dev/null | awk '{print $2}' | tr -d '\r\n')"
+                        if [ "$sni_flag" != "TRUE" ]; then
+                            log_msg "INFO" "  Đang bật tính năng SNI trên Zimbra Proxy (zimbraReverseProxySNIEnabled=TRUE)..."
+                            su - zimbra -c "/opt/zimbra/bin/zmprov mcf zimbraReverseProxySNIEnabled TRUE" >> "${LOG_FILE}" 2>&1 || true
+                        fi
+                        sni_enabled_checked=1
+                    fi
+
+                    log_msg "INFO" "  [5/5] Lưu chứng chỉ SNI tách riêng cho '${d}' (Zimbra domain: ${target_zdom})..."
+                    if save_sni_domain_cert "$target_zdom" "$d" "$zimbra_le_dir" "$domains_dump_file"; then
+                        sni_deployed=1
+                        ok_domains+=("$d")
+                    else
+                        fail_domains+=("$d")
+                    fi
+                fi
+            else
+                log_msg "WARN" "  Không tìm thấy /opt/zimbra/bin/zmcertmgr (Môi trường thử nghiệm). Đã lưu cert tại ${zimbra_le_dir}."
+                ok_domains+=("$d")
+            fi
+        done
+
+        [ -n "$domains_dump_file" ] && rm -f "$domains_dump_file" 2>/dev/null || true
+
+        # Triển khai toàn bộ SNI certs ra /opt/zimbra/conf/domaincerts/ 1 lần duy nhất
+        if [ "$sni_deployed" -eq 1 ] && [ -x /opt/zimbra/libexec/zmdomaincertmgr ]; then
+            log_msg "INFO" "Đang xuất toàn bộ chứng chỉ SNI ra /opt/zimbra/conf/domaincerts/ (zmdomaincertmgr deploycrts)..."
+            if ! su - zimbra -c "/opt/zimbra/libexec/zmdomaincertmgr deploycrts" >> "${LOG_FILE}" 2>&1; then
+                log_msg "ERROR" "zmdomaincertmgr deploycrts gặp lỗi! Vui lòng kiểm tra log."
+                cleanup_on_exit
+                trap - EXIT
+                return 1
+            fi
+        fi
+
+        # Khởi động lại dịch vụ Zimbra 1 lần duy nhất sau khi xử lý xong toàn bộ danh sách
+        if [ "$primary_deployed" -eq 1 ]; then
+            log_msg "INFO" "Đang khởi động lại dịch vụ Zimbra (Chế độ: ${RESTART_MODE:-full})..."
+            PROXY_STOPPED_BY_SCRIPT=0
+            MAILBOXD_STOPPED_BY_SCRIPT=0
+            if [ "${RESTART_MODE}" = "services" ]; then
+                [ -x /opt/zimbra/bin/zmproxyctl ] && su - zimbra -c "/opt/zimbra/bin/zmproxyctl restart" >> "${LOG_FILE}" 2>&1 || true
+                [ -x /opt/zimbra/bin/zmmailboxdctl ] && su - zimbra -c "/opt/zimbra/bin/zmmailboxdctl restart" >> "${LOG_FILE}" 2>&1 || true
+                [ -x /opt/zimbra/bin/zmmtactl ] && su - zimbra -c "/opt/zimbra/bin/zmmtactl restart" >> "${LOG_FILE}" 2>&1 || true
+            else
+                su - zimbra -c "/opt/zimbra/bin/zmcontrol restart" >> "${LOG_FILE}" 2>&1 || true
+            fi
+        elif [ "$sni_deployed" -eq 1 ]; then
+            log_msg "INFO" "Chỉ cập nhật chứng chỉ SNI -> Khởi động lại Zimbra Proxy (zmproxyctl restart) để nạp cert mới..."
+            PROXY_STOPPED_BY_SCRIPT=0
+            [ -x /opt/zimbra/bin/zmproxyctl ] && su - zimbra -c "/opt/zimbra/bin/zmproxyctl restart" >> "${LOG_FILE}" 2>&1 || true
+            if [ "$MAILBOXD_STOPPED_BY_SCRIPT" -eq 1 ]; then
+                MAILBOXD_STOPPED_BY_SCRIPT=0
+                [ -x /opt/zimbra/bin/zmmailboxdctl ] && su - zimbra -c "/opt/zimbra/bin/zmmailboxdctl start" >> "${LOG_FILE}" 2>&1 || true
+            fi
+        else
+            # Không deploy được domain nào -> khôi phục lại Proxy nếu đã dừng
+            cleanup_on_exit
+            trap - EXIT
+            log_msg "ERROR" "Không có chứng chỉ nào được cài đặt thành công (Lỗi: ${fail_domains[*]})."
+            return 1
+        fi
+
+        calculate_and_apply_exact_schedule "normal"
+        rm -f "$LOCK_FILE" 2>/dev/null || true
+        trap - EXIT
+
+        if [ ${#fail_domains[@]} -gt 0 ]; then
+            log_msg "WARN" "HOÀN TẤT MỘT PHẦN! Thành công: [${ok_domains[*]}] | Thất bại: [${fail_domains[*]}]."
+            return 1
+        fi
+        log_msg "INFO" "HOÀN TẤT! Đã cấp và cài đặt chứng chỉ TÁCH RIÊNG thành công cho: ${ok_domains[*]}"
+        return 0
+    fi
+
+    # ==========================================================================
+    # CHẾ ĐỘ 2 (TÙY CHỌN): GỘP CHUNG 1 CHỨNG CHỈ SAN VÀO commercial.crt
+    # ==========================================================================
     # Đảm bảo luôn giữ $(zmhostname) làm Primary Domain đầu tiên trên Zimbra
     # để các dịch vụ nội bộ (zmldap, zmconfigd, zmmailboxd) không bao giờ lỗi TLS khi restart
     if [ -x /opt/zimbra/bin/zmcertmgr ]; then
-        local zh_main
-        zh_main="$(get_zimbra_hostname | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')"
         if [ -n "$zh_main" ] && [[ "$zh_main" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]]; then
             local already_in=0
             for d in "${domains_to_process[@]}"; do
@@ -876,32 +1303,17 @@ renew_and_deploy_domains() {
         fi
     fi
 
-    # Chống chạy trùng tiến trình (Trả về mã 2 nếu đang có tiến trình khác chạy)
-    if [ -f "$LOCK_FILE" ]; then
-        local old_pid
-        old_pid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
-        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-            log_msg "INFO" "Một tiến trình zimbra-auto-ssl khác (PID ${old_pid}) đang thực thi. Bỏ qua lần gọi trùng này."
-            return 2
-        fi
-    fi
-    echo $$ > "$LOCK_FILE"
-    trap cleanup_on_exit EXIT
-
-    ensure_dependencies
-
     local primary_domain="${domains_to_process[0]}"
     local le_live_dir="/etc/letsencrypt/live/${primary_domain}"
 
     log_msg "INFO" "=================================================================="
+    log_msg "INFO" "Chế độ: GỘP CHUNG SAN (commercial.crt)"
     log_msg "INFO" "Bắt đầu cấp/gia hạn SSL cho: ${domains_to_process[*]}"
     log_msg "INFO" "Primary Domain (Thư mục chứng chỉ): ${primary_domain}"
     log_msg "INFO" "=================================================================="
 
-    # Chống Rate Limit Let's Encrypt (5 cert/tuần): Nếu có chứng chỉ RSA vừa cấp < 24h đủ domain,
-    # tái sử dụng trực tiếp để deploy vào Zimbra mà KHÔNG cần dừng Proxy hay gọi lại Let's Encrypt!
     local reuse_existing=0
-    if [ "$force_reissue" != "true" ] && can_reuse_fresh_le_cert "$le_live_dir" "${domains_to_process[@]}"; then
+    if [ "$force_reissue" != "true" ] && can_reuse_fresh_le_cert "$le_live_dir" "false" "${domains_to_process[@]}"; then
         reuse_existing=1
         log_msg "INFO" "[1-2/6] Phát hiện chứng chỉ Let's Encrypt RSA vừa cấp < 24h tại ${le_live_dir} đã bao phủ đủ domain."
         log_msg "INFO" "        Tái sử dụng trực tiếp để cài vào Zimbra (Chống dính Rate Limit & 0s dừng Proxy)!"
@@ -922,43 +1334,9 @@ renew_and_deploy_domains() {
             email_arg=("--email" "$eff_email")
         fi
 
-        # Ép chuẩn khóa RSA 2048 trên Certbot 1.10+ / 2.x / 3.x (vì Zimbra 8.7/8.8.15/9.0 KHÔNG hỗ trợ ECDSA)
-        # Lưu ý: certbot certonly --help ẩn --key-type, phải kiểm tra qua 'certbot --help all'
-        local key_type_args=()
-        if certbot --help all 2>&1 | grep -q -- "--key-type" || certbot certonly --help 2>&1 | grep -q -- "--key-type"; then
-            key_type_args=("--key-type" "rsa" "--rsa-key-size" "2048")
-        fi
+        stop_zimbra_port80_once
 
-        # Bước 1: Dừng tạm thời Zimbra Proxy (chỉ dừng nếu đang chạy) và chờ tối đa 5s nhả port 80
-        if [ -x /opt/zimbra/bin/zmproxyctl ]; then
-            if su - zimbra -c "/opt/zimbra/bin/zmproxyctl status" >/dev/null 2>&1; then
-                log_msg "INFO" "[1/6] Đang dừng tạm thời Zimbra Proxy (zmproxyctl stop)..."
-                PROXY_STOPPED_BY_SCRIPT=1
-                su - zimbra -c "/opt/zimbra/bin/zmproxyctl stop" >> "${LOG_FILE}" 2>&1 || true
-                local w
-                for w in 1 2 3 4 5; do
-                    is_port_80_busy || break
-                    sleep 1
-                done
-            fi
-        fi
-
-        # Nếu cổng 80 vẫn còn bị chiếm bởi zmmailboxdctl (trường hợp Zimbra không bật proxy)
-        if is_port_80_busy; then
-            if [ -x /opt/zimbra/bin/zmmailboxdctl ] && su - zimbra -c "/opt/zimbra/bin/zmmailboxdctl status" >/dev/null 2>&1; then
-                log_msg "INFO" "Port 80 vẫn đang bận, tạm dừng thêm zmmailboxdctl..."
-                MAILBOXD_STOPPED_BY_SCRIPT=1
-                su - zimbra -c "/opt/zimbra/bin/zmmailboxdctl stop" >> "${LOG_FILE}" 2>&1 || true
-                sleep 2
-            fi
-        fi
-
-        # Bước 2: Chạy Certbot Standalone (Bọc timeout 180s + ép RSA 2048)
         log_msg "INFO" "[2/6] Đang xin chứng chỉ Let's Encrypt RSA-2048 qua Certbot Standalone (Timeout 180s)..."
-        local timeout_cmd=()
-        if command -v timeout >/dev/null 2>&1; then
-            timeout_cmd=("timeout" "180")
-        fi
         if ! "${timeout_cmd[@]}" certbot certonly --standalone \
             --non-interactive \
             --agree-tos \
@@ -987,72 +1365,23 @@ renew_and_deploy_domains() {
         return 1
     fi
 
-    # Bước 3: Chuẩn bị thư mục /opt/zimbra/ssl/letsencrypt/<domain> và ghép ISRG Root X1 -> ca.pem
     local zimbra_le_dir="${ZIMBRA_LE_BASE}/${primary_domain}"
-    log_msg "INFO" "[3/6] Đang chuẩn bị chứng chỉ tại ${zimbra_le_dir}..."
-    mkdir -p "$zimbra_le_dir"
-    rm -rf "${zimbra_le_dir:?}"/*
-    cp -fL "${le_live_dir}"/*.pem "${zimbra_le_dir}/"
-
-    # Sử dụng ISRG Root X1 chuẩn đi kèm trong gói (hoặc tải mới nếu không có)
-    local root_ca_file="${zimbra_le_dir}/isrgrootx1.pem.txt"
-    if [ -f "$BUILTIN_ISRG_ROOT" ]; then
-        cp -f "$BUILTIN_ISRG_ROOT" "$root_ca_file"
-    else
-        wget -q -T 10 https://letsencrypt.org/certs/isrgrootx1.pem.txt --no-check-certificate -O "$root_ca_file" 2>/dev/null || true
+    log_msg "INFO" "[3-4/6] Đang chuẩn bị chứng chỉ tại ${zimbra_le_dir} & chạy zmcertmgr verifycrt comm..."
+    if ! prepare_and_verify_zimbra_bundle "$le_live_dir" "$zimbra_le_dir"; then
+        log_msg "ERROR" "zmcertmgr verifycrt comm thất bại! Giữ nguyên SSL cũ và bật lại Zimbra Proxy."
+        cleanup_on_exit
+        trap - EXIT
+        return 1
     fi
 
-    {
-        cat "$root_ca_file"
-        echo ""
-        cat "${zimbra_le_dir}/chain.pem"
-    } > "${zimbra_le_dir}/ca.pem"
-    chown -R zimbra:zimbra "$zimbra_le_dir" 2>/dev/null || true
-
-    # Bước 4: Verify chứng chỉ bằng zmcertmgr verifycrt comm
     if [ -x /opt/zimbra/bin/zmcertmgr ]; then
-        log_msg "INFO" "[4/6] Đang kiểm tra tính hợp lệ của chứng chỉ (zmcertmgr verifycrt comm)..."
-        if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr verifycrt comm privkey.pem cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
-            log_msg "WARN" "Thử trích xuất riêng Intermediate CA từ chain.pem + ISRG Root X1 để tránh xung đột cross-root cũ..."
-            {
-                openssl x509 -in "${zimbra_le_dir}/chain.pem" 2>/dev/null
-                echo ""
-                cat "$root_ca_file"
-            } > "${zimbra_le_dir}/ca.pem"
-            chown zimbra:zimbra "${zimbra_le_dir}/ca.pem" 2>/dev/null || true
-
-            if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr verifycrt comm privkey.pem cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
-                log_msg "ERROR" "zmcertmgr verifycrt comm thất bại! Giữ nguyên SSL cũ và bật lại Zimbra Proxy."
-                cleanup_on_exit
-                trap - EXIT
-                return 1
-            fi
-        fi
-
-        # Bước 5: Backup SSL cũ ra thư mục riêng (/var/backups/zimbra-auto-ssl, giữ tối đa 5 bản) & Deploy chứng chỉ mới
         log_msg "INFO" "[5/6] Đang sao lưu SSL cũ và cài đặt chứng chỉ mới vào Zimbra (zmcertmgr deploycrt comm)..."
-        mkdir -p "$BACKUP_BASE_DIR" 2>/dev/null || true
-        local backup_dir="${BACKUP_BASE_DIR}/commercial.bak.$(date '+%Y%m%d_%H%M%S')"
-        if [ -d "$ZIMBRA_CERT_DIR" ]; then
-            cp -a "$ZIMBRA_CERT_DIR" "$backup_dir" 2>/dev/null || true
-            ls -dt "${BACKUP_BASE_DIR}"/commercial.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -rf 2>/dev/null || true
-        fi
-        mkdir -p "$ZIMBRA_CERT_DIR"
-        cp -rf "${zimbra_le_dir}/privkey.pem" "$ZIMBRA_MAIN_KEY"
-        chown zimbra:zimbra "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
-        chmod 640 "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
-
-        if ! su - zimbra -c "cd '${zimbra_le_dir}' && /opt/zimbra/bin/zmcertmgr deploycrt comm cert.pem ca.pem" >> "${LOG_FILE}" 2>&1; then
-            log_msg "ERROR" "zmcertmgr deploycrt comm thất bại! Đang khôi phục commercial.key cũ và bật lại Zimbra Proxy..."
-            if [ -f "${backup_dir}/commercial.key" ]; then
-                cp -af "${backup_dir}/commercial.key" "$ZIMBRA_MAIN_KEY" 2>/dev/null || true
-            fi
+        if ! deploy_primary_commercial_cert "$zimbra_le_dir"; then
             cleanup_on_exit
             trap - EXIT
             return 1
         fi
 
-        # Bước 6: Khởi động lại dịch vụ Zimbra
         log_msg "INFO" "[6/6] Đang khởi động lại dịch vụ Zimbra (Chế độ: ${RESTART_MODE:-full})..."
         PROXY_STOPPED_BY_SCRIPT=0
         MAILBOXD_STOPPED_BY_SCRIPT=0
@@ -1069,7 +1398,6 @@ renew_and_deploy_domains() {
         MAILBOXD_STOPPED_BY_SCRIPT=0
     fi
 
-    # Tự động tính toán lại ngày hẹn gia hạn kế tiếp dựa trên ngày hết hạn thực tế của chứng chỉ mới
     calculate_and_apply_exact_schedule "normal"
 
     rm -f "$LOCK_FILE" 2>/dev/null || true
@@ -1091,7 +1419,7 @@ run_scheduled_renewal() {
     fi
 
     # Kiểm tra chứng chỉ THỰC TẾ đang chạy trên Zimbra (tránh bị đánh lừa bởi file cert chưa deploy trong /etc/letsencrypt)
-    local need_renew=0
+    local due_domains=()
     local before_days="${RENEW_BEFORE_DAYS:-5}"
     [[ "$before_days" =~ ^[0-9]+$ ]] || before_days=5
     local d cf dl
@@ -1102,24 +1430,29 @@ run_scheduled_renewal() {
             cf="$(find_cert_file_for_domain "$d" || true)"
         fi
         if [ -z "$cf" ] || [ ! -f "$cf" ] || is_self_signed_cert "$cf"; then
-            need_renew=1
-            break
+            due_domains+=("$d")
+            continue
         fi
         dl="$(get_cert_days_left "$cf")"
         if [ "$dl" -le "$before_days" ]; then
-            need_renew=1
-            break
+            due_domains+=("$d")
         fi
     done
 
-    if [ "$need_renew" -eq 0 ]; then
+    if [ ${#due_domains[@]} -eq 0 ]; then
         log_msg "INFO" "Chứng chỉ đang chạy trên Zimbra của (${clean_selected}) hiện vẫn còn hạn > ${before_days} ngày. Cập nhật lại lịch hẹn đích danh."
         calculate_and_apply_exact_schedule "normal"
         return 0
     fi
 
-    log_msg "INFO" "Kích hoạt gia hạn tự động theo lịch hẹn cho: ${clean_selected}"
-    renew_and_deploy_domains "$clean_selected" "false" "false"
+    local targets_to_renew="${clean_selected}"
+    if [ "${CERT_MODE:-sni}" != "san" ]; then
+        # Ở chế độ tách riêng SNI: CHỈ gia hạn đúng các domain sắp hết hạn / chưa có SSL (không đụng domain còn hạn dài)
+        targets_to_renew="${due_domains[*]}"
+    fi
+
+    log_msg "INFO" "Kích hoạt gia hạn tự động theo lịch hẹn (Chế độ: ${CERT_MODE:-sni}) cho: ${targets_to_renew}"
+    renew_and_deploy_domains "$targets_to_renew" "false" "false"
     local rc=$?
     if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
         [ "$rc" -eq 0 ] && log_msg "INFO" "Gia hạn tự động thành công. Đã cập nhật ngày hẹn cho chu kỳ tiếp theo."
@@ -1192,10 +1525,13 @@ build_header_summary() {
     fi
     local sel_text="${SELECTED_DOMAINS:-Chưa chọn domain nào}"
     local next_sched="${NEXT_SCHEDULED_DATE:-Chưa đặt lịch}"
+    local mode_label="Tách riêng từng domain (SNI)"
+    [ "${CERT_MODE:-sni}" = "san" ] && mode_label="Gộp chung 1 cert (SAN)"
 
     cat <<EOF
 Máy chủ Zimbra   : ${zh}
 Chứng chỉ SSL    : ${issuer} (Hết hạn: ${exp_date} | Còn lại: ${days_left})
+Chế độ cấp SSL   : ${mode_label}
 Domain Tự động   : ${sel_text}
 Chu kỳ cài đặt   : Tự gia hạn trước khi hết hạn ${RENEW_BEFORE_DAYS} ngày (lúc ${SCHEDULE_TIME})
 NGÀY HẸN KẾ TIẾP : ${next_sched}
@@ -1484,56 +1820,65 @@ tui_advanced_settings() {
         local choice=""
         if [ -n "$dlg" ]; then
             choice="$("$dlg" --title "4. CẤU HÌNH NÂNG CAO & BẢO VỆ SSL MUA" \
-                --menu "Chọn thông số cần thay đổi:" 18 "$TUI_W" 7 \
-                "1" "Bảo vệ SSL Mua trả phí (PROTECT_COMMERCIAL_SSL): ${PROTECT_COMMERCIAL_SSL}" \
-                "2" "Kiểm tra DNS trước khi chạy Certbot            : ${VERIFY_DNS_BEFORE_CERTBOT}" \
-                "3" "Tự động quét thêm tiền tố mail.<domain>        : ${DISCOVER_MAIL_PREFIX}" \
-                "4" "Chế độ khởi động lại Zimbra (full / services)  : ${RESTART_MODE}" \
-                "5" "Thêm/Sửa Domain phụ ngoài danh sách (EXTRA)    : ${EXTRA_DOMAINS:-Trống}" \
-                "6" "Email nhận cảnh báo Let's Encrypt              : ${ADMIN_EMAIL:-Tự động}" \
+                --menu "Chọn thông số cần thay đổi:" 19 "$TUI_W" 8 \
+                "1" "Chế độ cấp SSL (sni: tách riêng / san: gộp)    : ${CERT_MODE:-sni}" \
+                "2" "Bảo vệ SSL Mua trả phí (PROTECT_COMMERCIAL_SSL): ${PROTECT_COMMERCIAL_SSL}" \
+                "3" "Kiểm tra DNS trước khi chạy Certbot            : ${VERIFY_DNS_BEFORE_CERTBOT}" \
+                "4" "Tự động quét thêm tiền tố mail.<domain>        : ${DISCOVER_MAIL_PREFIX}" \
+                "5" "Chế độ khởi động lại Zimbra (full / services)  : ${RESTART_MODE}" \
+                "6" "Thêm/Sửa Domain phụ ngoài danh sách (EXTRA)    : ${EXTRA_DOMAINS:-Trống}" \
+                "7" "Email nhận cảnh báo Let's Encrypt              : ${ADMIN_EMAIL:-Tự động}" \
                 "0" "Quay lại Menu chính" 3>&1 1>&2 2>&3)" || return 0
         else
             echo -e "\n--- CẤU HÌNH NÂNG CAO ---"
-            echo "1) PROTECT_COMMERCIAL_SSL : ${PROTECT_COMMERCIAL_SSL}"
-            echo "2) VERIFY_DNS_BEFORE_CERTBOT: ${VERIFY_DNS_BEFORE_CERTBOT}"
-            echo "3) DISCOVER_MAIL_PREFIX   : ${DISCOVER_MAIL_PREFIX}"
-            echo "4) RESTART_MODE           : ${RESTART_MODE}"
-            echo "5) EXTRA_DOMAINS          : ${EXTRA_DOMAINS}"
-            echo "6) ADMIN_EMAIL            : ${ADMIN_EMAIL}"
+            echo "1) CERT_MODE (sni / san)    : ${CERT_MODE:-sni}"
+            echo "2) PROTECT_COMMERCIAL_SSL   : ${PROTECT_COMMERCIAL_SSL}"
+            echo "3) VERIFY_DNS_BEFORE_CERTBOT: ${VERIFY_DNS_BEFORE_CERTBOT}"
+            echo "4) DISCOVER_MAIL_PREFIX     : ${DISCOVER_MAIL_PREFIX}"
+            echo "5) RESTART_MODE             : ${RESTART_MODE}"
+            echo "6) EXTRA_DOMAINS            : ${EXTRA_DOMAINS}"
+            echo "7) ADMIN_EMAIL              : ${ADMIN_EMAIL}"
             echo "0) Quay lại"
-            read -r -p "Chọn [0-6]: " choice
+            read -r -p "Chọn [0-7]: " choice
         fi
 
         case "$choice" in
             1)
+                if [ "${CERT_MODE:-sni}" = "sni" ]; then
+                    save_config_value "CERT_MODE" "san"
+                else
+                    save_config_value "CERT_MODE" "sni"
+                fi
+                ;;
+            2)
                 if [ "${PROTECT_COMMERCIAL_SSL}" = "true" ]; then
                     save_config_value "PROTECT_COMMERCIAL_SSL" "false"
                 else
                     save_config_value "PROTECT_COMMERCIAL_SSL" "true"
                 fi
                 ;;
-            2)
+            3)
                 if [ "${VERIFY_DNS_BEFORE_CERTBOT}" = "true" ]; then
                     save_config_value "VERIFY_DNS_BEFORE_CERTBOT" "false"
                 else
                     save_config_value "VERIFY_DNS_BEFORE_CERTBOT" "true"
                 fi
                 ;;
-            3)
+            4)
                 if [ "${DISCOVER_MAIL_PREFIX}" = "true" ]; then
                     save_config_value "DISCOVER_MAIL_PREFIX" "false"
                 else
                     save_config_value "DISCOVER_MAIL_PREFIX" "true"
                 fi
                 ;;
-            4)
+            5)
                 if [ "${RESTART_MODE}" = "full" ]; then
                     save_config_value "RESTART_MODE" "services"
                 else
                     save_config_value "RESTART_MODE" "full"
                 fi
                 ;;
-            5)
+            6)
                 local new_extra=""
                 if [ -n "$dlg" ]; then
                     new_extra="$("$dlg" --title "Thêm Domain phụ (EXTRA_DOMAINS)" \
@@ -1543,7 +1888,7 @@ tui_advanced_settings() {
                 fi
                 save_config_value "EXTRA_DOMAINS" "$new_extra"
                 ;;
-            6)
+            7)
                 local new_mail=""
                 if [ -n "$dlg" ]; then
                     new_mail="$("$dlg" --title "Email nhận thông báo Let's Encrypt" \
@@ -1636,7 +1981,9 @@ Cách dùng:
   zimbra-auto-ssl ui                       Mở giao diện Menu đồ họa tương tác (TUI)
   zimbra-auto-ssl status                   Xem trạng thái SSL, danh sách domain và ngày hẹn kế tiếp
   zimbra-auto-ssl list-domains             Liệt kê tất cả domain quét được trên Zimbra & trạng thái DNS
-  zimbra-auto-ssl renew -d dom1,dom2       Cấp / Gia hạn SSL ngay lập tức cho domain chỉ định
+  zimbra-auto-ssl renew -d dom1,dom2       Cấp / Gia hạn SSL tách riêng từng domain (SNI mặc định)
+  zimbra-auto-ssl renew -d dom1,dom2 --mode san
+                                           Ép chế độ gộp chung 1 cert SAN (commercial.crt)
   zimbra-auto-ssl auto-add -d dom1,dom2    Thêm (cộng dồn) domain vào lịch tự động gia hạn
   zimbra-auto-ssl auto-remove -d dom1      Gỡ domain khỏi lịch tự động gia hạn
   zimbra-auto-ssl set-schedule --time HH:MM --before-days N
@@ -1701,6 +2048,7 @@ case "$cmd" in
         shift || true
         target_doms=""
         force_reissue="false"
+        mode_override=""
         while [ $# -gt 0 ]; do
             case "$1" in
                 -d|--domains)
@@ -1710,6 +2058,14 @@ case "$cmd" in
                 --force-reissue)
                     force_reissue="true"
                     shift
+                    ;;
+                --mode)
+                    if [ $# -lt 2 ] || { [ "$2" != "sni" ] && [ "$2" != "san" ]; }; then
+                        echo "[LỖI] --mode chỉ nhận giá trị 'sni' (tách riêng từng domain) hoặc 'san' (gộp chung)." >&2
+                        exit 1
+                    fi
+                    mode_override="$2"
+                    shift 2
                     ;;
                 *)
                     target_doms="${target_doms} $1"
@@ -1724,7 +2080,7 @@ case "$cmd" in
         if [ -z "$(echo "$target_doms" | xargs)" ]; then
             target_doms="$(get_zimbra_hostname)"
         fi
-        renew_and_deploy_domains "$target_doms" "false" "$force_reissue"
+        renew_and_deploy_domains "$target_doms" "false" "$force_reissue" "$mode_override"
         ;;
     "auto-add")
         require_root "$@"

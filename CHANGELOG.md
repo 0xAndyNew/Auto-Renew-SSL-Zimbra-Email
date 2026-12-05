@@ -4,6 +4,21 @@ Mọi thay đổi quan trọng của dự án **Zimbra Auto-SSL Manager (`zimbra
 
 ---
 
+## [1.1.0] - 2026-12-05
+
+### Tính năng mới — Tách riêng từng chứng chỉ theo từng domain (Per-Domain SNI mặc định)
+- **Mặc định tách riêng từng domain (`CERT_MODE="sni"`) — không gộp chung SAN**:
+  - Mỗi domain được xin **1 chứng chỉ RSA-2048 độc lập** tại `/etc/letsencrypt/live/<domain>/` (không lộ tên miền của khách hàng khác trong SAN, không bị giới hạn 100 domain của Let's Encrypt).
+  - Hostname chính (`$(zmhostname)`) được deploy vào `commercial.crt` qua `zmcertmgr deploycrt comm`.
+  - Các domain phụ được tự động ánh xạ sang domain LDAP tương ứng trên Zimbra, tự động bật `zimbraReverseProxySNIEnabled=TRUE`, tự động gắn `zimbraVirtualHostname` nếu chưa có, lưu & xuất chứng chỉ SNI riêng vào `/opt/zimbra/conf/domaincerts/` qua `zmdomaincertmgr savecrt` + `deploycrts`.
+  - Nếu chỉ cập nhật cert SNI (không thay `commercial.crt`), hệ thống chỉ chạy `zmproxyctl restart` (~5 giây, không cần khởi động lại Mailboxd/MTA/LDAP).
+- **Gia hạn thông minh độc lập từng domain & Bảo vệ SSL Mua tách biệt**:
+  - Khi tới ngày hẹn tự động (`cron-trigger`), chế độ `sni` **chỉ gia hạn đúng các domain sắp hết hạn** (`<= RENEW_BEFORE_DAYS`), không đụng tới các domain còn hạn dài.
+  - Bảo vệ `PROTECT_COMMERCIAL_SSL` áp dụng độc lập từng domain: kể cả khi `commercial.crt` chính đang là SSL Mua trả phí, các domain phụ dùng Let's Encrypt vẫn được cấp/gia hạn SNI bình thường mà không đụng tới `commercial.crt`.
+- **Tùy chọn chuyển đổi linh hoạt `CERT_MODE="sni" | "san"`**: Có thể chỉnh ngay trong TUI **Mục 4 (Cấu hình nâng cao)**, trong `/etc/zimbra-auto-ssl/config.conf`, hoặc qua cờ CLI `zimbra-auto-ssl renew -d ... --mode sni|san`.
+
+---
+
 ## [1.0.3] - 2026-12-05
 
 ### Tối ưu tốc độ mở TUI & Trải nghiệm vận hành SSH

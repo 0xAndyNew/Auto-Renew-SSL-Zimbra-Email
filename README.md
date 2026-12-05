@@ -1,11 +1,11 @@
 # Auto-Renew-SSL-Zimbra-Email (`zimbra-auto-ssl`)
 
-![Release](https://img.shields.io/badge/release-v1.0.3-blue?style=flat-square)
+![Release](https://img.shields.io/badge/release-v1.1.0-blue?style=flat-square)
 ![Zimbra](https://img.shields.io/badge/Zimbra-8.7%20%7C%208.8.15%20%7C%209.0%20%7C%2010.x-green?style=flat-square)
 ![Linux](https://img.shields.io/badge/OS-Ubuntu%20%7C%20Debian%20%7C%20CentOS%207%20%7C%20RHEL%20%7C%20Rocky%20%7C%20Alma%208--9-orange?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square)
 
-> **About**: Gói cài đặt chuẩn **`.deb`** (Ubuntu / Debian) và **`.rpm`** (CentOS 7 / RHEL / Rocky / AlmaLinux 8 & 9) giúp tự động hóa việc cấp mới, cấu hình và gia hạn chứng chỉ SSL Let's Encrypt cho mọi máy chủ email **Zimbra** — tích hợp **Giao diện Menu đồ họa tương tác trong SSH Terminal (TUI)**, cơ chế **Bảo vệ tên miền dùng SSL Mua trả phí (gồm Wildcard `*.domain` & Zimbra SNI)**, ép chuẩn khóa **RSA-2048** cho Certbot 2.x/3.x, và **Đặt lịch Đích danh theo ngày hết hạn thực tế của chứng chỉ** (không quét ngầm liên tục hàng ngày).
+> **About**: Gói cài đặt chuẩn **`.deb`** (Ubuntu / Debian) và **`.rpm`** (CentOS 7 / RHEL / Rocky / AlmaLinux 8 & 9) giúp tự động hóa việc cấp mới, cấu hình và gia hạn chứng chỉ SSL Let's Encrypt cho mọi máy chủ email **Zimbra** — mặc định **Tách riêng từng chứng chỉ độc lập cho từng domain (Per-Domain SNI qua `zmdomaincertmgr`, không gộp chung)**, tích hợp **Giao diện Menu đồ họa tương tác trong SSH Terminal (TUI)**, cơ chế **Bảo vệ tên miền dùng SSL Mua trả phí (gồm Wildcard `*.domain` & Zimbra SNI)**, ép chuẩn khóa **RSA-2048** cho Certbot 2.x/3.x, và **Đặt lịch Đích danh theo ngày hết hạn thực tế của chứng chỉ**.
 
 ---
 
@@ -26,6 +26,7 @@
 
 | Tính năng | Mô tả chi tiết |
 | :--- | :--- |
+| **Tách riêng từng domain (Per-Domain SNI mặc định)** | Mỗi domain được cấp 1 chứng chỉ RSA-2048 độc lập (`CERT_MODE="sni"`): `zmhostname` chính cài vào `commercial.crt`, các domain khác tự động bật SNI, gắn `zimbraVirtualHostname` và deploy riêng vào `/opt/zimbra/conf/domaincerts/` qua `zmdomaincertmgr` — không lộ tên miền khác trong ổ khóa SSL, không giới hạn 100 domain. |
 | **Giao diện Menu đồ họa SSH (TUI)** | Gõ `sudo zimbra-auto-ssl` để mở bảng điều khiển đồ họa (`whiptail` / `dialog` hoặc ANSI Menu) — tự động đo kích thước cửa sổ (`tput cols`/`lines`), chạy mượt trên cả cửa sổ PuTTY 80x24 mặc định. |
 | **Quét Domain Zimbra siêu nhẹ (1 JVM duy nhất)** | Quét toàn bộ `zmhostname`, danh sách domain và `zimbraVirtualHostname` trên Zimbra chỉ bằng **1 tiến trình `zmprov` duy nhất** (`zmprov -l getAllDomains -v`), không gây tải RAM/CPU trên server nhiều domain. |
 | **Chọn Domain `[X]` Gia hạn Ngay hoặc Tự động** | Bảng Checklist cho phép bấm phím `Space` tích chọn `[X]` domain cần xử lý -> Hộp thoại chọn **(1) Gia hạn chứng chỉ ngay** hoặc **(2) Thêm vào lịch gia hạn tự động**. Các domain không tích chọn `[ ]` tuyệt đối không thực hiện. |
@@ -37,19 +38,19 @@
 
 ## 2. Tải & Cài đặt nhanh (`.deb` / `.rpm`)
 
-Tải trực tiếp gói mới nhất tại mục **[GitHub Releases (`v1.0.3`)](https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/tag/v1.0.3)**:
+Tải trực tiếp gói mới nhất tại mục **[GitHub Releases (`v1.1.0`)](https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/tag/v1.1.0)**:
 
 ### Trên Ubuntu / Debian (`.deb`)
 ```bash
-wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.3/zimbra-auto-ssl_1.0.3_all.deb
-sudo dpkg -i zimbra-auto-ssl_1.0.3_all.deb
+wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.1.0/zimbra-auto-ssl_1.1.0_all.deb
+sudo dpkg -i zimbra-auto-ssl_1.1.0_all.deb
 sudo zimbra-auto-ssl
 ```
 
 ### Trên CentOS 7 / RHEL / Rocky / AlmaLinux 8 & 9 (`.rpm`)
 ```bash
-wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.3/zimbra-auto-ssl-1.0.3-1.noarch.rpm
-sudo rpm -Uvh zimbra-auto-ssl-1.0.3-1.noarch.rpm
+wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.1.0/zimbra-auto-ssl-1.1.0-1.noarch.rpm
+sudo rpm -Uvh zimbra-auto-ssl-1.1.0-1.noarch.rpm
 sudo zimbra-auto-ssl
 ```
 
@@ -62,9 +63,10 @@ sudo zimbra-auto-ssl
 Chạy lệnh `sudo zimbra-auto-ssl` trong cửa sổ SSH:
 
 ```text
-+----------------------- ZIMBRA AUTO-SSL MANAGER v1.0.3 -----------------------+
++----------------------- ZIMBRA AUTO-SSL MANAGER v1.1.0 -----------------------+
 | Máy chủ Zimbra   : mail.vietnam24h.pro                                       |
 | Chứng chỉ SSL    : Let's Encrypt (Hết hạn: 21/01/2027 02:30 | Còn: 60 ngày)  |
+| Chế độ cấp SSL   : Tách riêng từng domain (SNI)                              |
 | Domain Tự động   : mail.vietnam24h.pro mail.congtya.vn                       |
 | Chu kỳ cài đặt   : Tự gia hạn trước khi hết hạn 5 ngày (lúc 02:30)           |
 | NGÀY HẸN KẾ TIẾP : 02:30 ngày 16/01/2027                                     |
@@ -151,6 +153,7 @@ sudo zimbra-auto-ssl install-deps
 | `DISCOVER_ROOT_DOMAIN` | `"false"` | Tự động bổ sung `<domain>` gốc vào danh sách quét. |
 | `VERIFY_DNS_BEFORE_CERTBOT` | `"true"` | Kiểm tra bản ghi DNS A/AAAA trước khi gọi Certbot để tránh lỗi domain chưa trỏ DNS. |
 | `ADMIN_EMAIL` | `""` | Email nhận thông báo từ Let's Encrypt (để trống tự lấy `admin@<domain>`). |
+| `CERT_MODE` | `"sni"` | `"sni"` (mặc định): tách riêng 1 cert độc lập cho từng domain qua `zmdomaincertmgr`; `"san"`: gộp chung vào `commercial.crt`. |
 | `RESTART_MODE` | `"full"` | `"full"`: chạy `zmcontrol restart`; `"services"`: chỉ restart độc lập `zmproxyctl`, `zmmailboxdctl`, `zmmtactl`. |
 | `LOG_FILE` | `"/var/log/zimbra-auto-ssl.log"` | Đường dẫn lưu file nhật ký hoạt động (tự xoay vòng hàng tháng qua `logrotate`). |
 
@@ -172,8 +175,8 @@ sudo zimbra-auto-ssl install-deps
 ```text
 Auto-Renew-SSL-Zimbra-Email/
 ├── dist/
-│   ├── zimbra-auto-ssl_1.0.3_all.deb            # Gói cài đặt cho Ubuntu / Debian
-│   └── zimbra-auto-ssl-1.0.3-1.noarch.rpm       # Gói cài đặt cho CentOS 7 / RHEL / Rocky / Alma 8-9
+│   ├── zimbra-auto-ssl_1.1.0_all.deb            # Gói cài đặt cho Ubuntu / Debian
+│   └── zimbra-auto-ssl-1.1.0-1.noarch.rpm       # Gói cài đặt cho CentOS 7 / RHEL / Rocky / Alma 8-9
 ├── src/
 │   ├── usr/sbin/zimbra-auto-ssl                 # Chương trình chính & Giao diện Menu TUI
 │   ├── etc/zimbra-auto-ssl/config.conf          # File cấu hình mặc định
@@ -199,16 +202,16 @@ python build_packages.py
 
 ## 8. Nâng cấp, Gỡ cài đặt & Xử lý sự cố (FAQ)
 
-### Nâng cấp từ phiên bản cũ lên `v1.0.3` (Giữ nguyên toàn bộ cấu hình & lịch hẹn)
+### Nâng cấp từ phiên bản cũ lên `v1.1.0` (Giữ nguyên toàn bộ cấu hình & lịch hẹn)
 - **Ubuntu / Debian**:
   ```bash
-  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.3/zimbra-auto-ssl_1.0.3_all.deb
-  sudo dpkg -i zimbra-auto-ssl_1.0.3_all.deb
+  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.1.0/zimbra-auto-ssl_1.1.0_all.deb
+  sudo dpkg -i zimbra-auto-ssl_1.1.0_all.deb
   ```
 - **CentOS / RHEL / Rocky / AlmaLinux**:
   ```bash
-  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.0.3/zimbra-auto-ssl-1.0.3-1.noarch.rpm
-  sudo rpm -Uvh zimbra-auto-ssl-1.0.3-1.noarch.rpm
+  wget https://github.com/0xAndyNew/Auto-Renew-SSL-Zimbra-Email/releases/download/v1.1.0/zimbra-auto-ssl-1.1.0-1.noarch.rpm
+  sudo rpm -Uvh zimbra-auto-ssl-1.1.0-1.noarch.rpm
   ```
 
 ### Gỡ cài đặt gói

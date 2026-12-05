@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 Công cụ đóng gói đa nền tảng (Windows / Linux) tạo file cài đặt chuẩn:
-  1. dist/zimbra-auto-ssl_1.0.3_all.deb       (Ubuntu / Debian)
-  2. dist/zimbra-auto-ssl-1.0.3-1.noarch.rpm  (CentOS 7 / RHEL / Rocky / AlmaLinux 8 & 9)
+  1. dist/zimbra-auto-ssl_1.1.0_all.deb       (Ubuntu / Debian)
+  2. dist/zimbra-auto-ssl-1.1.0-1.noarch.rpm  (CentOS 7 / RHEL / Rocky / AlmaLinux 8 & 9)
 
 Đảm bảo:
   - 100% file script dùng chuẩn xuống dòng Unix (LF) và phân quyền POSIX (0755/0644)
@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 PKG_NAME = "zimbra-auto-ssl"
-PKG_VERSION = "1.0.3"
+PKG_VERSION = "1.1.0"
 PKG_RELEASE = "1"
 BUILD_TIME = int(time.time())
 
@@ -404,7 +404,7 @@ if [ -f /etc/zimbra-auto-ssl/config.conf ]; then
     fi
 fi
 echo "======================================================================"
-echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.0.3"
+echo " CÀI ĐẶT THÀNH CÔNG: zimbra-auto-ssl v1.1.0"
 echo "----------------------------------------------------------------------"
 echo " • Gõ lệnh:  sudo zimbra-auto-ssl          -> Mở Giao diện Menu TUI"
 echo " • Gõ lệnh:  sudo zimbra-auto-ssl status   -> Xem SSL & Ngày hẹn"
