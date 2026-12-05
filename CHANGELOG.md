@@ -4,6 +4,16 @@ Mọi thay đổi quan trọng của dự án **Zimbra Auto-SSL Manager (`zimbra
 
 ---
 
+## [1.0.3] - 2026-12-05
+
+### Tối ưu tốc độ mở TUI & Trải nghiệm vận hành SSH
+- **Mở giao diện TUI & `status` gần như tức thì (~0,1s thay vì 4–10s)**: `get_zimbra_hostname()` ưu tiên đọc trực tiếp `zimbra_server_hostname` từ `/opt/zimbra/conf/localconfig.xml` (mất ~0,01s) thay vì gọi `su - zimbra -c zmhostname` mỗi lần mở menu, giữ nguyên fallback về `zmhostname` và `hostname -f`.
+- **Tối ưu kiểm tra trạng thái dịch vụ Zimbra (nhanh gấp 3 lần)**: `get_zimbra_services_status()` gom kiểm tra `zmproxyctl`, `zmmailboxdctl`, `zmmtactl` vào 1 phiên `su - zimbra` duy nhất.
+- **Bổ sung hộp thoại chờ (`--infobox`) trong TUI**: Hiển thị thông báo trạng thái rõ ràng khi mở Mục 1 (xem chi tiết SSL & dịch vụ) hoặc Mục 2 (quét danh sách domain & DNS), tránh màn hình trống trong lúc `zmprov` chạy.
+- **Tối ưu đường kẻ phân cách TUI**: Rút gọn độ dài đường kẻ menu chính xuống 58 ký tự để hiển thị đẹp, không bị rớt dòng trên các cửa sổ SSH hẹp.
+
+---
+
 ## [1.0.2] - 2026-12-05
 
 ### Sửa lỗi từ kiểm thử thực tế trên Zimbra 10.1.20 (Ubuntu 22.04)

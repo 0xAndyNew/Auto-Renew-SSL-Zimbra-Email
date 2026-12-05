@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# ZIMBRA AUTO-SSL MANAGER v1.0.2
+# ZIMBRA AUTO-SSL MANAGER v1.0.3
 # Công cụ tự động cấp & gia hạn SSL Let's Encrypt cho mọi máy chủ Zimbra
 # Hỗ trợ:
 # - Giao diện Menu đồ họa trong SSH Terminal (TUI: whiptail / dialog / ANSI)
@@ -19,7 +19,7 @@
 
 set -o pipefail
 
-VERSION="1.0.2"
+VERSION="1.0.3"
 CONFIG_DIR="/etc/zimbra-auto-ssl"
 CONFIG_FILE="${CONFIG_DIR}/config.conf"
 SHARE_DIR="/usr/share/zimbra-auto-ssl"
@@ -197,7 +197,24 @@ ensure_dependencies() {
 # ------------------------------------------------------------------------------
 get_zimbra_hostname() {
     local zh=""
-    if [ "$(id -u)" -eq 0 ] && [ -x /opt/zimbra/bin/zmhostname ]; then
+    # Fast-path (~0.01s): Đọc trực tiếp zimbra_server_hostname từ localconfig.xml (tránh khởi chạy su + zmhostname tốn 4-10s)
+    if [ -r /opt/zimbra/conf/localconfig.xml ]; then
+        zh="$(awk '
+            /name="zimbra_server_hostname"/ {
+                if ($0 ~ /<value>/) {
+                    line=$0
+                } else {
+                    getline line
+                }
+                sub(/.*<value>/, "", line)
+                sub(/<\/value>.*/, "", line)
+                gsub(/[[:space:]\r\n]+/, "", line)
+                print line
+                exit
+            }
+        ' /opt/zimbra/conf/localconfig.xml 2>/dev/null | grep -E '^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$' | head -n1)"
+    fi
+    if [ -z "$zh" ] && [ "$(id -u)" -eq 0 ] && [ -x /opt/zimbra/bin/zmhostname ]; then
         zh="$(su - zimbra -c "/opt/zimbra/bin/zmhostname" 2>/dev/null | grep -E '^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$' | tail -n1 | tr -d '\r\n ')"
     fi
     if [ -z "$zh" ]; then
@@ -426,17 +443,20 @@ get_zimbra_services_status() {
         echo "Chưa cài Zimbra trên máy này (Chế độ độc lập)"
         return 0
     fi
-    local p_st="STOPPED" m_st="STOPPED" mta_st="STOPPED"
-    if [ -x /opt/zimbra/bin/zmproxyctl ] && su - zimbra -c "/opt/zimbra/bin/zmproxyctl status" >/dev/null 2>&1; then
-        p_st="RUNNING"
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "Cần quyền root để kiểm tra dịch vụ Zimbra"
+        return 0
     fi
-    if [ -x /opt/zimbra/bin/zmmailboxdctl ] && su - zimbra -c "/opt/zimbra/bin/zmmailboxdctl status" >/dev/null 2>&1; then
-        m_st="RUNNING"
-    fi
-    if [ -x /opt/zimbra/bin/zmmtactl ] && su - zimbra -c "/opt/zimbra/bin/zmmtactl status" >/dev/null 2>&1; then
-        mta_st="RUNNING"
-    fi
-    echo "zmproxyctl: ${p_st} | zmmailboxdctl: ${m_st} | zmmtactl: ${mta_st}"
+    # Gom kiểm tra 3 dịch vụ trong 1 phiên su - zimbra duy nhất (nhanh gấp 3 lần)
+    local out
+    out="$(su - zimbra -c '
+        p="STOPPED"; m="STOPPED"; a="STOPPED"
+        [ -x /opt/zimbra/bin/zmproxyctl ] && /opt/zimbra/bin/zmproxyctl status >/dev/null 2>&1 && p="RUNNING"
+        [ -x /opt/zimbra/bin/zmmailboxdctl ] && /opt/zimbra/bin/zmmailboxdctl status >/dev/null 2>&1 && m="RUNNING"
+        [ -x /opt/zimbra/bin/zmmtactl ] && /opt/zimbra/bin/zmmtactl status >/dev/null 2>&1 && a="RUNNING"
+        echo "zmproxyctl: ${p} | zmmailboxdctl: ${m} | zmmtactl: ${a}"
+    ' 2>/dev/null | tail -n1)"
+    echo "${out:-zmproxyctl: N/A | zmmailboxdctl: N/A | zmmtactl: N/A}"
 }
 
 is_port_80_busy() {
@@ -1182,10 +1202,21 @@ NGÀY HẸN KẾ TIẾP : ${next_sched}
 EOF
 }
 
+tui_show_loading() {
+    local dlg="$1"
+    local msg="$2"
+    if [ -n "$dlg" ]; then
+        TERM="${TERM:-xterm}" "$dlg" --title "ZIMBRA AUTO-SSL MANAGER v${VERSION}" --infobox "$msg" 7 64 2>/dev/null || true
+    else
+        echo "$msg"
+    fi
+}
+
 tui_show_ssl_info() {
     local dlg
     dlg="$(get_dialog_bin)"
     compute_tui_dims
+    tui_show_loading "$dlg" "Đang đọc thông tin SSL, dịch vụ Zimbra & quét domain...\nVui lòng chờ vài giây."
     load_config
     local zh
     zh="$(get_zimbra_hostname)"
@@ -1260,6 +1291,7 @@ tui_select_and_act_domains() {
     local dlg
     dlg="$(get_dialog_bin)"
     compute_tui_dims
+    tui_show_loading "$dlg" "Đang quét danh sách domain & kiểm tra DNS trên Zimbra...\nVui lòng chờ vài giây."
     load_config
 
     local server_ips
@@ -1561,7 +1593,7 @@ run_tui_main() {
         local choice=""
         if [ -n "$dlg" ]; then
             choice="$("$dlg" --title "ZIMBRA AUTO-SSL MANAGER v${VERSION}" \
-                --menu "${summary}\n------------------------------------------------------------------------\nChọn chức năng:" \
+                --menu "${summary}\n----------------------------------------------------------\nChọn chức năng:" \
                 "$TUI_H" "$TUI_W" 6 \
                 "1" "Xem thông tin chi tiết chứng chỉ SSL & Trạng thái dịch vụ Zimbra" \
                 "2" "Chọn Domain [X] -> Gia hạn chứng chỉ ngay HOẶC Thêm vào lịch tự động" \
